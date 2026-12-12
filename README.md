@@ -28,7 +28,8 @@ ROS 2 Jazzy와 Physical AI Tools로 만든 OMX 프로젝트입니다. 두 작업
 OMX-/
 ├── README.md                  ← 지금 보는 안내
 ├── docs/
-│   └── OMX-Run-Guide.pdf      ← 실행 가이드 (명령, 패널 순서, 파일 위치)
+│   ├── OMX-Run-Guide.pdf      ← 실행 가이드 (명령, 패널 순서, 파일 위치)
+│   └── src/                   ← PDF 원본 HTML과 다시 만드는 build.sh
 ├── CLAUDE.md                  ← 터미널 Claude가 자동으로 읽는 프로젝트 안내
 ├── omx_ball_catch/            ← [탁구공] PC의 ~/omx_ball_catch 그대로. 실행에 직접 쓰임
 │   ├── start_omx.sh, panel_bringup.py, omx_ball_catch/discover_hardware.py

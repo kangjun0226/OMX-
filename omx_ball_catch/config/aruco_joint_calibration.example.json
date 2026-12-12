@@ -1,0 +1,15 @@
+{
+  "dictionary": "DICT_5X5_50",
+  "reference": {
+    "id": 4,
+    "size_m": null,
+    "xyz_m": null,
+    "rpy_rad": null
+  },
+  "tool": {
+    "id": 5,
+    "size_m": null,
+    "xyz_m": null,
+    "rpy_rad": null
+  }
+}

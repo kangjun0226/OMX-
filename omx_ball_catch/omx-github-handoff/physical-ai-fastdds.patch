@@ -79,10 +79,10 @@ index 8032709..f807088 100644
      }
  }
 diff --git a/physical_ai_server/config/omx_f_config.yaml b/physical_ai_server/config/omx_f_config.yaml
-index b302ad7..694715c 100644
+index b302ad7..336c21f 100644
 --- a/physical_ai_server/config/omx_f_config.yaml
 +++ b/physical_ai_server/config/omx_f_config.yaml
-@@ -3,12 +3,12 @@ physical_ai_server:
+@@ -3,12 +3,15 @@ physical_ai_server:
      omx_f:
        observation_list:
          - camera1
@@ -94,6 +94,9 @@ index b302ad7..694715c 100644
          - camera1:/camera1/image_raw/compressed
 -        # - camera2:/camera2/image_raw/compressed #check your camera topic from 'ros2 topic list' command
 +        - camera2:/camera2/image_raw/compressed
++
++      preview_camera_topic_list:
++        - /camera3/image_raw/compressed
  
        joint_topic_list:
          - follower:/joint_states
@@ -161,109 +164,70 @@ index b412c1f..ee5c04f 100644
    <depend>rosbag_recorder</depend>
    <exec_depend>web_video_server</exec_depend>
    <exec_depend>rosbridge_suite</exec_depend>
-diff --git a/physical_ai_server/physical_ai_server/inference/inference_manager.py b/physical_ai_server/physical_ai_server/inference/inference_manager.py
-index c180608..8772e2b 100644
---- a/physical_ai_server/physical_ai_server/inference/inference_manager.py
-+++ b/physical_ai_server/physical_ai_server/inference/inference_manager.py
-@@ -34,6 +34,7 @@ class InferenceManager:
-         self.policy_type = None
-         self.policy_path = None
-         self.policy = None
-+        self.unsmoothed_action_indices = []
+diff --git a/physical_ai_server/physical_ai_server/communication/communicator.py b/physical_ai_server/physical_ai_server/communication/communicator.py
+index 3679eaf..9b66302 100644
+--- a/physical_ai_server/physical_ai_server/communication/communicator.py
++++ b/physical_ai_server/physical_ai_server/communication/communicator.py
+@@ -366,12 +366,13 @@ class Communicator:
+         self.status_publisher.publish(status)
  
-     def validate_policy(self, policy_path: str) -> bool:
-         result_message = ''
-@@ -64,13 +65,36 @@ class InferenceManager:
+     def get_image_topic_list_callback(self, request, response):
+-        camera_topic_list = []
+-        for topic_name in self.camera_topics.values():
+-            topic = topic_name
+-            if topic.endswith('/compressed'):
+-                topic = topic[:-11]
+-            camera_topic_list.append(topic)
++        configured = list(self.camera_topics.values())
++        available = configured + [
++            topic for topic in parse_topic_list(self.params.get('preview_camera_topic_list', []))
++            if self.node.count_publishers(topic)
++        ]
++        # The manager passes the base topic to the compressed video streamer.
++        camera_topic_list = list(dict.fromkeys(topic.removesuffix('/compressed') for topic in available))
  
-     def load_policy(self):
-         try:
-+            self.unsmoothed_action_indices = []
-             policy_cls = self._get_policy_class(self.policy_type)
-             self.policy = policy_cls.from_pretrained(self.policy_path)
-+            self._load_action_smoothing()
-             return True
-         except Exception as e:
-             print(f'Failed to load policy from {self.policy_path}: {e}')
-             return False
- 
-+    def _load_action_smoothing(self):
-+        path = os.path.join(self.policy_path, 'action_smoothing.json')
-+        if not os.path.isfile(path):
-+            return
-+        settings = read_json_file(path)
-+        if not isinstance(settings, dict):
-+            raise ValueError(f'Invalid action smoothing settings: {path}')
-+        indices = settings.get('unsmoothed_action_indices')
-+        if not isinstance(indices, list):
-+            raise ValueError('unsmoothed_action_indices must be a list.')
-+        if not indices:
-+            return
-+        if (self.policy_type != 'act' or
-+                self.policy.config.temporal_ensemble_coeff is None):
-+            raise ValueError('Selective action smoothing requires ACT temporal ensembling.')
-+        action_size = self.policy.config.output_features['action'].shape[0]
-+        if any(type(index) is not int or not 0 <= index < action_size for index in indices):
-+            raise ValueError(f'Action indices must be integers between 0 and {action_size - 1}.')
-+        self.unsmoothed_action_indices = indices
-+        print(f'ACT temporal ensembling bypasses action indices {indices}', flush=True)
-+
-     def clear_policy(self):
-         if hasattr(self, 'policy'):
-             del self.policy
-@@ -89,7 +113,14 @@ class InferenceManager:
- 
-         observation = self._preprocess(images, state, task_instruction)
-         with torch.inference_mode():
--            action = self.policy.select_action(observation)
-+            if self.unsmoothed_action_indices:
-+                actions = self.policy.predict_action_chunk(observation)
-+                indices = self.unsmoothed_action_indices
-+                current = actions[:, 0, indices].clone()
-+                action = self.policy.temporal_ensembler.update(actions).clone()
-+                action[:, indices] = current
-+            else:
-+                action = self.policy.select_action(observation)
-             action = action.squeeze(0).to('cpu').numpy()
- 
-         return action
+         if len(camera_topic_list) == 0:
+             self.node.get_logger().error('No image topics found')
 diff --git a/physical_ai_server/physical_ai_server/physical_ai_server.py b/physical_ai_server/physical_ai_server/physical_ai_server.py
-index f05e0cc..238b877 100644
+index f05e0cc..014c24e 100644
 --- a/physical_ai_server/physical_ai_server/physical_ai_server.py
 +++ b/physical_ai_server/physical_ai_server/physical_ai_server.py
-@@ -51,6 +51,7 @@ from physical_ai_server.communication.communicator import Communicator
- from physical_ai_server.data_processing.data_manager import DataManager
- from physical_ai_server.data_processing.hf_api_worker import HfApiWorker
- from physical_ai_server.inference.inference_manager import InferenceManager
-+from physical_ai_server.inference.omx_waypoint_trajectory import JOINT_NAMES, OmxWaypointTrajectory
- from physical_ai_server.timer.timer_manager import TimerManager
- from physical_ai_server.training.training_manager import TrainingManager
- from physical_ai_server.utils.parameter_utils import (
-@@ -61,6 +62,7 @@ from physical_ai_server.utils.parameter_utils import (
+@@ -61,6 +61,10 @@ from physical_ai_server.utils.parameter_utils import (
  
  import rclpy
  from rclpy.node import Node
++from rcl_interfaces.msg import ParameterType, SetParametersResult
++from rcl_interfaces.srv import SetParametersAtomically
 +from std_srvs.srv import SetBool, Trigger
++from trajectory_msgs.msg import JointTrajectory
  
  
  class PhysicalAIServer(Node):
-@@ -84,6 +86,7 @@ class PhysicalAIServer(Node):
+@@ -84,6 +88,10 @@ class PhysicalAIServer(Node):
          self.total_joint_order = None
          self.on_recording = False
          self.on_inference = False
 +        self.act_policy_started = False
++        self.act_stage = None
++        self.act_gripper_snap = None
++        self.act_error = None
  
          self.hf_cancel_on_progress = False
  
-@@ -95,6 +98,16 @@ class PhysicalAIServer(Node):
+@@ -95,6 +103,20 @@ class PhysicalAIServer(Node):
          self.training_status_timer = None
  
          self._init_core_components()
 +        self.throw_controller = None
++        self.act_target_publisher = None
 +        self.throw_act_request = None
 +        self.leader_mode = False
 +        if os.environ.get('OMX_THROW_ENABLED') == '1':
 +            from physical_ai_server.throw_controller import ThrowController
 +
++            self.act_target_publisher = self.create_publisher(
++                JointTrajectory, '/omx_throw/act_joint_targets', 5,
++            )
 +            self.throw_controller = ThrowController(
 +                self, self._stop_act_for_throw, lambda: self.on_inference,
 +                lambda: self.act_policy_started, self._prepare_act_recovery,
@@ -271,7 +235,7 @@ index f05e0cc..238b877 100644
  
          self._init_ros_publisher()
          self._init_ros_service()
-@@ -105,6 +118,9 @@ class PhysicalAIServer(Node):
+@@ -105,6 +127,9 @@ class PhysicalAIServer(Node):
  
          self.goal_repo_id = None
  
@@ -281,7 +245,7 @@ index f05e0cc..238b877 100644
      def _init_core_components(self):
          self.communicator: Optional[Communicator] = None
          self.data_manager: Optional[DataManager] = None
-@@ -154,6 +170,12 @@ class PhysicalAIServer(Node):
+@@ -154,6 +179,13 @@ class PhysicalAIServer(Node):
          for service_name, service_type, callback in service_definitions:
              self.create_service(service_type, service_name, callback)
  
@@ -289,12 +253,21 @@ index f05e0cc..238b877 100644
 +            self.create_service(SetBool, '/omx_throw/leader_mode', self._set_leader_mode)
 +            self.create_service(GetSavedPolicyList, '/omx_throw/act_models', self._list_throw_models)
 +            self.create_service(SendCommand, '/omx_throw/start_act', self._start_throw_act)
++            self.create_service(SetParametersAtomically, '/omx_throw/start_filtered_act', self._start_filtered_act)
 +            self.create_service(Trigger, '/omx_throw/stop_act', self._stop_throw_act)
 +
          self.get_logger().info('ROS services initialized successfully')
  
      def _setup_timer_callbacks(self):
-@@ -514,7 +536,126 @@ class PhysicalAIServer(Node):
+@@ -166,6 +198,7 @@ class PhysicalAIServer(Node):
+         self.get_logger().info(f'Initializing ROS parameters for robot type: {robot_type}')
+         param_names = [
+             'camera_topic_list',
++            'preview_camera_topic_list',
+             'joint_topic_list',
+             'observation_list',
+             'joint_list',
+@@ -514,15 +547,165 @@ class PhysicalAIServer(Node):
              self.timer_manager.stop(timer_name=self.operation_mode)
              return
  
@@ -334,6 +307,28 @@ index f05e0cc..238b877 100644
 +        response.saved_policy_type = ['act'] * len(paths)
 +        response.success = True
 +        response.message = f'Found {len(paths)} local ACT checkpoints.'
++        return response
++
++    def _start_filtered_act(self, request, response):
++        try:
++            values = {parameter.name: parameter.value for parameter in request.parameters}
++            if (len(request.parameters) != len(values) or
++                    set(values) - {'policy_path', 'instruction', 'fps', 'joint_filters'} or
++                    any(values[name].type != ParameterType.PARAMETER_STRING
++                        for name in ('policy_path', 'instruction')) or
++                    values['fps'].type != ParameterType.PARAMETER_INTEGER):
++                raise ValueError('ACT 시작 요청의 모델 설정을 확인하세요.')
++            fps = values['fps'].integer_value
++            if not 1 <= fps <= 60:
++                raise ValueError('FPS는 1~60 범위여야 합니다.')
++            task = SendCommand.Request()
++            task.task_info.policy_path = values['policy_path'].string_value
++            task.task_info.task_instruction = [values['instruction'].string_value]
++            task.task_info.fps = fps
++            result = self._start_throw_act(task, SendCommand.Response())
++            response.result = SetParametersResult(successful=result.success, reason=result.message)
++        except (KeyError, ValueError) as error:
++            response.result = SetParametersResult(successful=False, reason=str(error))
 +        return response
 +
 +    def _start_throw_act(self, request, response):
@@ -383,6 +378,7 @@ index f05e0cc..238b877 100644
 +        if request is None or self.inference_manager.policy_path != request.task_info.policy_path:
 +            return None
 +
++
 +        def restart():
 +            response = self._start_throw_act(request, SendCommand.Response())
 +            if not response.success:
@@ -415,22 +411,40 @@ index f05e0cc..238b877 100644
 +            status.phase = TaskStatus.READY
 +            self.communicator.publish_status(status)
 +
++    def _publish_inference_action(self, commands):
++        self.communicator.publish_action(joint_msg_datas=commands)
++        target = commands.get('leader')
++        if self.act_target_publisher is not None and isinstance(target, JointTrajectory):
++            self.act_target_publisher.publish(target)
++
      def _inference_timer_callback(self):
 +        if self._throw_owns_control():
 +            return
          error_msg = ''
          current_status = TaskStatus()
          camera_msgs, follower_msgs, _ = self.communicator.get_latest_data()
-@@ -534,6 +675,8 @@ class PhysicalAIServer(Node):
+         if (camera_msgs is None or
+                 len(camera_msgs) != len(self.params['camera_topic_list'])):
++            self.act_stage = 'ACT 카메라 입력 대기 중 (camera1, camera2)'
+             self.get_logger().info('Waiting for camera data...')
+             return
+         elif follower_msgs is None:
++            self.act_stage = 'ACT 팔로워 관절값 대기 중 (/joint_states)'
+             self.get_logger().info('Waiting for follower data...')
+             return
+ 
+@@ -533,7 +716,10 @@ class PhysicalAIServer(Node):
+                 self.total_joint_order)
          except Exception as e:
              error_msg = f'Failed to convert messages: {str(e)}, please check the robot type again!'
++            self.act_error = error_msg
              self.on_inference = False
 +            if self.throw_controller is not None and self.throw_controller.auto_armed:
 +                self.throw_controller.disarm_auto(f'ACT 추론 오류 · {e}')
              current_status.phase = TaskStatus.READY
              current_status.error = error_msg
              self.communicator.publish_status(status=current_status)
-@@ -541,12 +684,28 @@ class PhysicalAIServer(Node):
+@@ -541,12 +727,11 @@ class PhysicalAIServer(Node):
              self.timer_manager.stop(timer_name=self.operation_mode)
              return
  
@@ -441,82 +455,75 @@ index f05e0cc..238b877 100644
 -
          try:
 +            if self.inference_manager.policy is None:
++                self.act_stage = 'ACT 모델 로딩 중'
 +                if not self.inference_manager.load_policy():
 +                    raise RuntimeError('Failed to load policy')
-+                self.omx_waypoint_trajectory = None
-+                settings = Path(self.inference_manager.policy_path) / 'waypoint_interpolation.json'
-+                if settings.is_file():
-+                    if (self.robot_type != 'omx_f' or self.total_joint_order != JOINT_NAMES or
-+                            self.inference_manager.policy_type != 'act' or
-+                            self.inference_manager.policy.config.temporal_ensemble_coeff is not None):
-+                        raise ValueError(
-+                            'Waypoint interpolation requires an OMX-F ACT policy without temporal ensembling.'
-+                        )
-+                    profile = json.loads(settings.read_text())
-+                    if profile.get('snap_gripper') and self.throw_controller is not None:
-+                        profile['gripper_open_rad'] = self.throw_controller.settings['open_position']
-+                        profile['gripper_closed_rad'] = self.throw_controller.settings['closed_position']
-+                    self.omx_waypoint_trajectory = OmxWaypointTrajectory(
-+                        self.inference_fps, **profile,
-+                    )
-+                    self.get_logger().info('OMX waypoint interpolation enabled.')
-+
              if not self.on_inference:
                  self.get_logger().info('Inference mode is not active')
                  current_status = self.data_manager.get_current_record_status()
-@@ -556,6 +715,14 @@ class PhysicalAIServer(Node):
+@@ -556,24 +741,44 @@ class PhysicalAIServer(Node):
                  self.timer_manager.stop(timer_name=self.operation_mode)
                  return
  
-+            trajectory = self.omx_waypoint_trajectory
-+            if trajectory is not None:
-+                startup_ready, opening = trajectory.prepare_startup_gripper(follower_data)
-+                if opening is not None:
-+                    self.communicator.publish_action(joint_msg_datas={'leader': opening})
-+                if not startup_ready or not trajectory.ready():
-+                    return
-+
++            self.act_stage = 'ACT 관절 목표 계산 중'
              action = self.inference_manager.predict(
                  images=camera_data,
                  state=follower_data,
-@@ -565,15 +732,19 @@ class PhysicalAIServer(Node):
+                 task_instruction=self.task_instruction[0]
+             )
+ 
++            if self.act_gripper_snap is not None:
++                index = self.total_joint_order.index('gripper_joint_1')
++                action[index] = self.act_gripper_snap.update(
++                    float(action[index]), float(follower_data[index]),
++                )
++
++            opening_notice = None
++            if self.throw_controller is not None and self.robot_type == 'omx_f' and (
++                    self.inference_manager.policy_type == 'act'):
++                action, opening_notice = self.throw_controller.guard_act_gripper_opening(
++                    action, self.total_joint_order,
++                )
++                if action is None:
++                    self.act_stage = opening_notice
++                    return
++
++                action = self.throw_controller.limit_act_gripper_closing(
++                    action, self.total_joint_order, self.inference_fps,
++                )
++
              self.get_logger().info(
                  f'Action data: {action}')
  
--            action_pub_msgs = self.data_manager.data_converter.tensor_array2joint_msgs(
+             action_pub_msgs = self.data_manager.data_converter.tensor_array2joint_msgs(
 -                action,
 -                self.joint_topic_types,
 -                self.joint_order
--            )
-+            if trajectory is None:
-+                action_pub_msgs = self.data_manager.data_converter.tensor_array2joint_msgs(
-+                    action,
-+                    self.joint_topic_types,
-+                    self.joint_order
-+                )
-+            else:
-+                command = trajectory.build(follower_data, action)
-+                action_pub_msgs = {'leader': command} if command is not None else None
++                action, self.joint_topic_types, self.joint_order,
+             )
  
 -            self.communicator.publish_action(
 -                joint_msg_datas=action_pub_msgs
 -            )
 +            if action_pub_msgs is not None:
-+                self.communicator.publish_action(joint_msg_datas=action_pub_msgs)
++                self._publish_inference_action(action_pub_msgs)
 +                self.act_policy_started = True
++                self.act_stage = opening_notice or 'ACT 추론 실행 중'
              current_status = self.data_manager.get_current_record_status()
              current_status.phase = TaskStatus.INFERENCING
              self.communicator.publish_status(status=current_status)
-@@ -583,6 +754,8 @@ class PhysicalAIServer(Node):
+@@ -582,7 +787,10 @@ class PhysicalAIServer(Node):
+             self.get_logger().error(f'Inference failed, please check : {str(e)}')
              error_msg = f'Inference failed, please check : {str(e)}'
              self.on_recording = False
++            self.act_error = error_msg
              self.on_inference = False
 +            if self.throw_controller is not None and self.throw_controller.auto_armed:
 +                self.throw_controller.disarm_auto(f'ACT 추론 오류 · {e}')
              current_status = self.data_manager.get_current_record_status()
              current_status.phase = TaskStatus.READY
              current_status.error = error_msg
-@@ -763,6 +936,16 @@ class PhysicalAIServer(Node):
+@@ -763,6 +971,16 @@ class PhysicalAIServer(Node):
  
      def user_interaction_callback(self, request, response):
          try:
@@ -533,7 +540,7 @@ index f05e0cc..238b877 100644
              if request.command == SendCommand.Request.START_RECORD:
                  if self.on_recording:
                      self.get_logger().info('Restarting the recording.')
-@@ -787,6 +970,7 @@ class PhysicalAIServer(Node):
+@@ -787,6 +1005,7 @@ class PhysicalAIServer(Node):
                  self.joint_topic_types = self.communicator.get_publisher_msg_types()
                  self.operation_mode = 'inference'
                  task_info = request.task_info
@@ -541,12 +548,11 @@ index f05e0cc..238b877 100644
                  self.task_instruction = task_info.task_instruction
  
                  valid_result, result_message = self.inference_manager.validate_policy(
-@@ -798,11 +982,16 @@ class PhysicalAIServer(Node):
+@@ -798,11 +1017,23 @@ class PhysicalAIServer(Node):
                      self.get_logger().error(response.message)
                      return response
  
 +                self.inference_manager.clear_policy()
-+                self.omx_waypoint_trajectory = None
                  self.init_robot_control_parameters_from_user_task(
                      task_info
                  )
@@ -554,11 +560,19 @@ index f05e0cc..238b877 100644
                      self.on_recording = True
 +                if self.throw_controller is not None:
 +                    self.throw_controller.pose_save_unlocked = False
++                self.act_gripper_snap = None
++                if (self.throw_controller is not None and self.robot_type == 'omx_f'
++                        and self.inference_manager.policy_type == 'act'
++                        and 'gripper_joint_1' in self.total_joint_order):
++                    self.throw_controller.reset_act_gripper_approach()
++                    self.act_gripper_snap = self.throw_controller.act_gripper_snap()
 +                self.act_policy_started = False
++                self.act_error = None
++                self.act_stage = 'ACT 카메라와 관절값 대기 중'
                  self.on_inference = True
                  self.start_recording_time = time.perf_counter()
                  response.success = True
-@@ -814,10 +1003,14 @@ class PhysicalAIServer(Node):
+@@ -814,10 +1045,14 @@ class PhysicalAIServer(Node):
                      response.message = 'Not currently recording'
                  else:
                      if request.command == SendCommand.Request.STOP:
@@ -576,7 +590,7 @@ index f05e0cc..238b877 100644
  
                      elif request.command == SendCommand.Request.MOVE_TO_NEXT:
                          self.get_logger().info('Moving to next episode')
-@@ -1059,6 +1252,10 @@ class PhysicalAIServer(Node):
+@@ -1059,6 +1294,10 @@ class PhysicalAIServer(Node):
          return response
  
      def set_robot_type_callback(self, request, response):
@@ -587,12 +601,31 @@ index f05e0cc..238b877 100644
          try:
              self.get_logger().info(f'Setting robot type to: {request.robot_type}')
              self.operation_mode = 'collection'
+diff --git a/docker/compose.throw.yml b/docker/compose.throw.yml
+new file mode 100644
+index 0000000..61f4dc9
+--- /dev/null
++++ b/docker/compose.throw.yml
+@@ -0,0 +1,13 @@
++services:
++  physical_ai_manager:
++    volumes:
++      - ../physical_ai_manager/nginx.conf:/etc/nginx/conf.d/default.conf:ro
++      - ../physical_ai_manager/omx-throw:/usr/share/nginx/html/omx-throw:ro
++  physical_ai_server:
++    image: omx-physical-ai-server:1.0.0-throw
++    build:
++      context: ./throw-runtime
++    pull_policy: never
++    environment:
++      - OMX_THROW_ENABLED=1
++      - OMX_INFERENCE_HOME_STEPS=${OMX_INFERENCE_HOME_STEPS:-}
 diff --git a/docker/start_omx_manager.sh b/docker/start_omx_manager.sh
 new file mode 100755
-index 0000000..4d9d396
+index 0000000..0a5be04
 --- /dev/null
 +++ b/docker/start_omx_manager.sh
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,150 @@
 +#!/usr/bin/env bash
 +set -u
 +
@@ -616,6 +649,18 @@ index 0000000..4d9d396
 +    exit 2
 +fi
 +if [[ "$throw_panel" == true ]]; then
++    home_file=pingpong_act_initial_positions.yaml
++    OMX_INFERENCE_HOME_STEPS=$(/usr/bin/python3 - "$HOME/open_manipulator/open_manipulator_bringup/config/omx_f_follower_ai/$home_file" <<'PROFILE'
++import json
++import sys
++import yaml
++
++with open(sys.argv[1]) as profile:
++    parameters = yaml.safe_load(profile)['joint_trajectory_executor']['ros__parameters']
++print(json.dumps([parameters[name] for name in parameters['step_names']]))
++PROFILE
++    ) || exit 1
++    export OMX_INFERENCE_HOME_STEPS
 +    compose+=(-f compose.throw.yml)
 +    manager_url=http://localhost/omx-throw/?ui=camera-preview-1
 +fi
@@ -635,11 +680,17 @@ index 0000000..4d9d396
 +}
 +
 +server_service_available() {
++    local service_name=/get_robot_types
++    local service_type=physical_ai_interfaces/srv/GetRobotTypeList
++    if [[ "$throw_panel" == true ]]; then
++        service_name=/omx_throw/start_filtered_act
++        service_type=rcl_interfaces/srv/SetParametersAtomically
++    fi
 +    timeout 3s docker exec "$container" bash --norc -c '
 +        source /opt/ros/jazzy/setup.bash &&
 +        source /root/ros2_ws/install/setup.bash &&
-+        ros2 service type /get_robot_types
-+    ' 2>/dev/null | grep -qx 'physical_ai_interfaces/srv/GetRobotTypeList'
++        ros2 service type "$1"
++    ' bash "$service_name" 2>/dev/null | grep -Fxq "$service_type"
 +}
 +
 +manager_page_available() {
@@ -709,7 +760,7 @@ index 0000000..4d9d396
 +        fi
 +        exit
 +    fi
-+    printf '%s\n' 'Port 9090 is already in use but /get_robot_types is unavailable. Stop the old ROS launch and retry.' >&2
++    printf '%s\n' 'Port 9090 is already in use but the expected ACT service is unavailable. Stop the old ROS launch and retry.' >&2
 +    exit 1
 +fi
 +
@@ -735,21 +786,271 @@ index 0000000..08262e6
 +RUN apt-get update && apt-get install -y --no-install-recommends ros-jazzy-control-msgs \
 +    && rm -rf /var/lib/apt/lists/*
 +ENV OMX_THROW_ENABLED=1
+diff --git a/physical_ai_manager/omx-throw/encoder-graph.js b/physical_ai_manager/omx-throw/encoder-graph.js
+new file mode 100644
+index 0000000..4b66baf
+--- /dev/null
++++ b/physical_ai_manager/omx-throw/encoder-graph.js
+@@ -0,0 +1,243 @@
++'use strict';
++
++const encoderGraph = (() => {
++  const names = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'gripper_joint_1'];
++  const colors = ['#116b7a', '#a65216', '#5540a2', '#267741', '#ad3158', '#515f72'];
++  const visible = names.map(() => true);
++  const idleWindow = 20_000;
++  const maximumSamples = 5000;
++  const topics = {
++    '/joint_states': ['sensor_msgs/msg/JointState', 'measured', 40],
++    '/arm_controller/controller_state': ['control_msgs/msg/JointTrajectoryControllerState', 'reference', 40],
++    '/omx_throw/act_joint_targets': ['trajectory_msgs/msg/JointTrajectory', 'target', 80],
++  };
++  const root = document.getElementById('encoder-panel');
++  const summary = document.getElementById('encoder-state');
++  const canvas = document.getElementById('encoder-chart');
++  const ctx = canvas.getContext('2d');
++  const history = {measured: [], reference: [], target: []};
++  let checkpoint = '';
++  let subscribedSocket;
++  let active = false;
++  let frozenAt;
++  let sessionStart;
++  let pendingStartUntil;
++  let redraw;
++  let zoom = 1;
++  const pan = document.getElementById('encoder-pan');
++  const zoomIn = document.getElementById('encoder-zoom-in');
++  const zoomOut = document.getElementById('encoder-zoom-out');
++  const zoomReset = document.getElementById('encoder-zoom-reset');
++  const interval = document.getElementById('encoder-interval');
++
++  function clearHistory() {
++    history.measured = [];
++    history.reference = [];
++    history.target = [];
++    frozenAt = undefined;
++    sessionStart = undefined;
++    pendingStartUntil = undefined;
++    zoom = 1;
++    pan.value = 1000;
++  }
++
++  function startSession() {
++    if (active) return;
++    clearHistory();
++    sessionStart = performance.now();
++    active = true;
++    render();
++  }
++
++  function syncSocket(socket) {
++    const desired = checkpoint && socket?.readyState === WebSocket.OPEN ? socket : undefined;
++    if (subscribedSocket === desired) return;
++    if (subscribedSocket?.readyState === WebSocket.OPEN) {
++      for (const topic of Object.keys(topics)) {
++        subscribedSocket.send(JSON.stringify({op: 'unsubscribe', id: `encoder-${topic}`, topic}));
++      }
++    }
++    subscribedSocket = desired;
++    if (subscribedSocket) {
++      for (const [topic, [type, , throttleRate]] of Object.entries(topics)) {
++        subscribedSocket.send(JSON.stringify({
++          op: 'subscribe', id: `encoder-${topic}`, topic, type, throttle_rate: throttleRate, queue_length: 1,
++        }));
++      }
++    }
++  }
++
++  function drawTrace(samples, index, x, y, dash) {
++    let previous;
++    ctx.beginPath();
++    ctx.strokeStyle = colors[index];
++    ctx.setLineDash(dash);
++    for (const sample of samples) {
++      const position = sample.values[index];
++      if (position == null) {
++        previous = undefined;
++        continue;
++      }
++      if (previous == null || sample.gap) ctx.moveTo(x(sample.at), y(position));
++      else ctx.lineTo(x(sample.at), y(position));
++      previous = sample.at;
++    }
++    ctx.stroke();
++    ctx.setLineDash([]);
++  }
++
++  function render() {
++    const now = frozenAt ?? performance.now();
++    const fullStart = sessionStart ?? now - idleWindow;
++    const fullDuration = Math.max(1, now - fullStart);
++    const duration = fullDuration / zoom;
++    const start = fullStart + (fullDuration - duration) * Number(pan.value) / 1000;
++    const end = start + duration;
++    zoomIn.disabled = zoom >= 32;
++    zoomOut.disabled = zoom <= 1;
++    zoomReset.disabled = pan.disabled = zoom === 1;
++    interval.textContent = `표시 ${(duration / 1000).toFixed(1)}초`;
++    const plotted = Object.fromEntries(Object.entries(history).map(([kind, samples]) =>
++      [kind, samples.filter(({at}) => at >= start && at <= end)]));
++    if (sessionStart == null) {
++      for (const kind of Object.keys(history)) history[kind] = history[kind].filter(({at}) => at >= fullStart);
++    }
++    const measured = history.measured.at(-1);
++    summary.textContent = frozenAt != null ? `ACT 종료 · 전체 ${(fullDuration / 1000).toFixed(1)}초 고정`
++      : !subscribedSocket ? 'ROS 연결 대기 중'
++      : !measured || now - measured.at > 1500 ? 'OMX-F 관절값 수신 대기 중 (/joint_states)'
++      : active ? `ACT 실행 중 · 시작부터 ${(fullDuration / 1000).toFixed(1)}초 기록` : '실측 각도 · 최근 20초';
++    const width = canvas.clientWidth;
++    const height = canvas.clientHeight;
++    if (!width || !height || !ctx) return;
++    const scale = window.devicePixelRatio || 1;
++    if (canvas.width !== Math.round(width * scale) || canvas.height !== Math.round(height * scale)) {
++      canvas.width = Math.round(width * scale);
++      canvas.height = Math.round(height * scale);
++    }
++    let low = Infinity;
++    let high = -Infinity;
++    for (const samples of Object.values(plotted)) {
++      for (const {values} of samples) {
++        values.forEach((q, i) => {
++          if (visible[i] && Number.isFinite(q)) {
++            low = Math.min(low, q);
++            high = Math.max(high, q);
++          }
++        });
++      }
++    }
++    if (!Number.isFinite(low)) { low = -1; high = 1; }
++    const pad = Math.max(.05, (high - low) * .10);
++    const x = (at) => 44 + (at - start) / duration * (width - 55);
++    const y = (q) => 12 + (high + pad - q) / (high - low + 2 * pad) * (height - 37);
++    ctx.setTransform(scale, 0, 0, scale, 0, 0);
++    ctx.clearRect(0, 0, width, height);
++    ctx.fillStyle = '#456068';
++    ctx.font = '11px system-ui';
++    ctx.strokeStyle = '#dbe6e7';
++    ctx.lineWidth = 1;
++    for (let i = 0; i <= 4; i++) {
++      const q = low - pad + i * (high - low + 2 * pad) / 4;
++      const row = y(q);
++      ctx.beginPath(); ctx.moveTo(43, row); ctx.lineTo(width - 10, row); ctx.stroke();
++      ctx.fillText(q.toFixed(2), 2, row + 3);
++    }
++    for (let i = 0; i <= 4; i++) {
++      const elapsed = duration * i / 4;
++      const seconds = (start + elapsed - (sessionStart ?? now)) / 1000;
++      const tick = x(start + elapsed);
++      const label = i === 4 && zoom === 1 ? (frozenAt == null ? '현재' : '종료') : `${Number(seconds.toFixed(1))}초`;
++      ctx.fillText(label, tick - (i === 4 ? 25 : 0), height - 5);
++    }
++    ctx.lineWidth = 1.6;
++    for (let i = 0; i < names.length; i++) {
++      if (!visible[i]) continue;
++      drawTrace(plotted.measured, i, x, y, []);
++      drawTrace(plotted.reference, i, x, y, [7, 3, 1, 3]);
++      drawTrace(plotted.target, i, x, y, [2, 4]);
++    }
++  }
++
++  zoomIn.onclick = () => { zoom = Math.min(32, zoom * 2); render(); };
++  zoomOut.onclick = () => { zoom = Math.max(1, zoom / 2); render(); };
++  zoomReset.onclick = () => { zoom = 1; pan.value = 1000; render(); };
++  pan.oninput = render;
++
++  const legend = document.getElementById('encoder-joints');
++  names.forEach((name, i) => {
++    const button = document.createElement('button');
++    button.type = 'button';
++    button.textContent = i === 5 ? '그리퍼' : `J${i + 1}`;
++    button.style.setProperty('--joint-color', colors[i]);
++    button.setAttribute('aria-pressed', 'true');
++    button.onclick = () => {
++      visible[i] = !visible[i];
++      button.setAttribute('aria-pressed', String(visible[i]));
++      render();
++    };
++    legend.append(button);
++  });
++
++  return {
++    select(path, socket) {
++      if (path !== checkpoint) {
++        checkpoint = path;
++        active = false;
++        clearHistory();
++      }
++      root.hidden = !path;
++      syncSocket(socket);
++      if (!path) {
++        clearInterval(redraw);
++        redraw = undefined;
++        return;
++      }
++      if (redraw == null) redraw = setInterval(render, 200);
++      render();
++    },
++    begin() {
++      startSession();
++      pendingStartUntil = performance.now() + 1200;
++    },
++    state(status) {
++      const running = Boolean(status?.act_running && checkpoint === status.active_policy_path);
++      if (running) pendingStartUntil = undefined;
++      if (active && !running) {
++        if (status && pendingStartUntil != null && performance.now() < pendingStartUntil) return;
++        pendingStartUntil = undefined;
++        frozenAt = performance.now();
++        active = false;
++        render();
++      } else if (running) {
++        startSession();
++      }
++    },
++    ingest(topic, msg) {
++      if (!checkpoint || frozenAt != null || !Object.hasOwn(topics, topic)) return;
++      const kind = topics[topic][1];
++      if (kind === 'target' && !active) return;
++      const joints = kind === 'measured' ? msg.name : msg.joint_names;
++      const positions = kind === 'measured' ? msg.position
++        : kind === 'reference' ? msg.reference?.positions
++        : msg.points?.at(-1)?.positions;
++      if (!Array.isArray(joints) || !Array.isArray(positions)) return;
++      const values = names.map((joint) => {
++        const q = positions[joints.indexOf(joint)];
++        return Number.isFinite(q) ? q : null;
++      });
++      if (!values.some(Number.isFinite)) return;
++      const at = performance.now();
++      const previous = history[kind].at(-1);
++      history[kind].push({at, values, gap: previous != null && at - previous.at > 1000});
++      if (history[kind].length > maximumSamples) {
++        const samples = history[kind];
++        history[kind] = samples.filter((sample, index) =>
++          index % 2 === 0 || index === samples.length - 1 || sample.gap || samples[index + 1]?.gap);
++        if (history[kind].length > maximumSamples) {
++          history[kind] = samples.filter((sample, index) => index % 2 === 0 || index === samples.length - 1);
++        }
++      }
++    },
++  };
++})();
 diff --git a/physical_ai_manager/omx-throw/index.html b/physical_ai_manager/omx-throw/index.html
 new file mode 100644
-index 0000000..91246e1
+index 0000000..d2a35f8
 --- /dev/null
 +++ b/physical_ai_manager/omx-throw/index.html
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,193 @@
 +<!doctype html>
 +<html lang="ko">
 +<head>
 +<meta charset="utf-8">
 +<meta name="viewport" content="width=device-width, initial-scale=1">
 +<title>OMX 투척 제어</title>
-+<link rel="stylesheet" href="panel.css?v=camera-preview-1">
++<link rel="stylesheet" href="panel.css?v=encoder-reference-1">
 +<script src="swing-preview.js?v=2" defer></script>
-+<script src="panel.js?v=stalled-grasp-recovery-1" defer></script>
++<script src="encoder-graph.js?v=5" defer></script>
++<script src="panel.js?v=act-gripper-snap-1" defer></script>
 +</head>
 +<body>
 +<main>
@@ -791,6 +1092,7 @@ index 0000000..91246e1
 +  <section>
 +    <h2>ACT 집기 추론</h2>
 +    <p id="act-status" role="status">ROS 연결 대기 중</p>
++    <p id="act-error" role="status" hidden></p>
 +    <form id="act-form">
 +      <label>학습 체크포인트<select id="act-model" required>
 +        <option value="">체크포인트 목록 대기 중</option>
@@ -806,6 +1108,20 @@ index 0000000..91246e1
 +        <button id="act-reload" type="button" disabled>목록 새로고침</button>
 +      </div>
 +    </form>
++    <section id="encoder-panel" hidden aria-labelledby="encoder-heading">
++      <h3 id="encoder-heading">엔코더 관절 위치</h3>
++      <p id="encoder-state" role="status">관절 데이터 대기 중</p>
++      <div class="encoder-legend"><span>엔코더 실측</span><span>컨트롤러 보간 목표</span><span>ACT 경로 전송 목표</span></div>
++      <div id="encoder-joints" aria-label="표시할 관절"></div>
++      <div class="encoder-controls">
++        <button type="button" id="encoder-zoom-in">확대</button>
++        <button type="button" id="encoder-zoom-out">축소</button>
++        <button type="button" id="encoder-zoom-reset">전체 보기</button>
++        <label>구간 이동<input type="range" id="encoder-pan" min="0" max="1000" value="1000" disabled></label>
++        <output id="encoder-interval"></output>
++      </div>
++      <canvas id="encoder-chart" role="img" aria-label="여섯 관절의 엔코더 실측, 컨트롤러 보간 목표, ACT 경로 전송 목표 그래프"></canvas>
++    </section>
 +  </section>
 +  <section>
 +    <h2>제어권 전환</h2>
@@ -816,7 +1132,7 @@ index 0000000..91246e1
 +    <p id="auto-throw-status" role="status">수동 제어</p>
 +    <p>ACT가 공을 잡고 파지가 확인되면 자동으로 직접 제어로 전환해 던집니다.</p>
 +    <details id="grasp-setup">
-+      <summary>자동 파지 확인 기준 등록</summary>
++      <summary>그리퍼 기준 영상 기록 (참고용)</summary>
 +      <p>카메라 중앙 영역을 사용합니다. 그리퍼 각도와 화면 구도를 비슷하게 유지하며 빈 상태와 탁구공을 잡은 상태를 각각 저장하세요.</p>
 +      <p id="grasp-reference-help" role="status"></p>
 +      <div class="buttons">
@@ -847,7 +1163,7 @@ index 0000000..91246e1
 +    <div class="buttons">
 +      <button disabled data-command="save_ready">현재 자세를 준비 자세로 저장</button>
 +      <button disabled data-command="save_swing">현재 자세를 스윙 끝 자세로 저장</button>
-+      <button disabled data-command="save_reset">현재 자세를 초기 자세로 저장</button>
++      <button disabled data-command="save_reset">현재 자세를 투척 후 복귀 자세로 저장</button>
 +      <button disabled data-command="save_open">현재 그리퍼를 열림값으로 저장</button>
 +      <button disabled data-command="save_closed">수동 닫기 목표 저장 (선택)</button>
 +    </div>
@@ -860,11 +1176,13 @@ index 0000000..91246e1
 +    <p id="motion-help" role="status">ROS 연결 대기 중</p>
 +    <div class="buttons">
 +      <button data-command="ready">준비 자세 이동</button>
++      <button data-command="act_home">탁구공 ACT 학습 시작 자세로 이동</button>
++      <button data-command="swing_end">스윙 끝 자세 이동</button>
 +      <button data-command="swing_test">팔 스윙 테스트</button>
 +      <button data-command="open">그리퍼 열기</button>
 +      <button data-command="close">그리퍼 닫기</button>
 +      <button data-command="measure_delay">그리퍼 개방 지연 측정</button>
-+      <button data-command="reset">초기 자세 복귀</button>
++      <button data-command="reset">추론 모드 초기 자세 복귀</button>
 +      <button class="primary" data-command="throw">던지기 실행</button>
 +    </div>
 +    <p id="motion-result" role="status" aria-live="polite"></p>
@@ -896,6 +1214,20 @@ index 0000000..91246e1
 +        <label>작업면 높이 (베이스 원점 기준, m)<input name="table_height_m" type="number" min="-.1" max=".1" step=".001" required></label>
 +        <label>최소 여유 높이 (m)<input name="clearance_m" type="number" min=".015" max=".1" step=".001" required></label>
 +      </div>
++      <fieldset class="grasp-settings">
++        <legend>자동 파지 판정 및 재집기</legend>
++        <div class="fields">
++          <label>ACT 그리퍼 즉시 개폐<select name="act_gripper_snap">
++            <option value="0">끄기</option><option value="1">켜기</option>
++          </select></label>
++          <label>ACT 닫기 목표 (rad)<input name="act_gripper_close_rad" type="number" min="0" max=".13" step=".001" required></label>
++          <label>ACT 전체 닫힘 이동 시간 (초)<input name="act_gripper_close_s" type="number" min="0" max="5" step=".05" required></label>
++          <label>파지 조건 유지 시간 (초)<input name="grasp_hold_s" type="number" min=".35" max="3" step=".01" required></label>
++          <label>정체 시 재집기 대기 시간 (초)<input name="grasp_retry_s" type="number" min="5" max="180" step=".1" required></label>
++        </div>
++        <p>닫힘 이동 시간은 열림에서 닫힘까지의 전체 범위를 기준으로 합니다. 0초는 닫힘 속도 제한을 끕니다.</p>
++        <p>파지 허용 범위는 0.144~0.160 rad입니다. 그리퍼가 닫힌 채 다른 각도에서 설정 시간만큼 정체되면 그리퍼를 열고 같은 ACT 모델로 다시 집습니다.</p>
++      </fieldset>
 +      <div class="buttons"><button type="submit">설정 저장</button><button type="button" id="use-delay">측정값을 지연 칸에 입력</button></div>
 +    </form>
 +  </section>
@@ -904,10 +1236,10 @@ index 0000000..91246e1
 +</html>
 diff --git a/physical_ai_manager/omx-throw/panel.css b/physical_ai_manager/omx-throw/panel.css
 new file mode 100644
-index 0000000..3dc6b8b
+index 0000000..670ced3
 --- /dev/null
 +++ b/physical_ai_manager/omx-throw/panel.css
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,66 @@
 +:root{font:16px/1.55 system-ui,sans-serif;color:#152b36;background:#eff4f5}
 +*{box-sizing:border-box}
 +main{max-width:1040px;margin:38px auto;padding:0 24px 32px}
@@ -952,12 +1284,34 @@ index 0000000..3dc6b8b
 +#grasp-setup{margin:12px 0}
 +#wrist-camera-preview.show-grasp-region .camera-frame::after{content:"";position:absolute;inset:30%;border:2px solid #f5b45b;pointer-events:none}
 +#grasp-reference-result.error,#grasp-angle-guide.error{color:#a51c32}
++
++#encoder-panel{margin-bottom:0;padding:14px;background:#f6f9fa}
++#encoder-panel h3{margin:0;font-size:1.02rem}
++.encoder-legend{display:flex;flex-wrap:wrap;gap:14px;margin:10px 0;font-size:.82rem}
++.encoder-legend span::before{content:"";display:inline-block;width:16px;margin-right:6px;vertical-align:middle;border-top:2px solid #456068}
++.encoder-legend span:nth-child(2)::before{border-top:2px dashed #456068}
++.encoder-legend span:nth-child(3)::before{border-top:2px dotted #456068}
++#encoder-joints{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
++#encoder-joints button{padding:4px 8px;border-left:4px solid var(--joint-color);background:white;color:#152b36;font-size:.82rem}
++#encoder-joints button[aria-pressed="false"]{opacity:.45}
++#encoder-chart{display:block;width:100%;height:clamp(200px,34vh,320px);background:white;border:1px solid #d9e4e6;border-radius:8px}
++.grasp-settings{margin:14px 0 0;border:1px solid #d9e4e6;border-radius:8px;padding:10px}
++.grasp-settings legend{font-weight:650;padding:0 6px}
++.grasp-settings p{font-size:.83rem}
++
++.encoder-controls{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px}
++.encoder-controls button{font-size:.82rem;padding:4px 8px}
++.encoder-controls label{flex:1;min-width:115px}
++.encoder-controls output{font-size:.82rem;min-width:70px;font-variant-numeric:tabular-nums}
++
++
++#act-error{color:#a51c32}
 diff --git a/physical_ai_manager/omx-throw/panel.js b/physical_ai_manager/omx-throw/panel.js
 new file mode 100644
-index 0000000..1334638
+index 0000000..600f2c5
 --- /dev/null
 +++ b/physical_ai_manager/omx-throw/panel.js
-@@ -0,0 +1,574 @@
+@@ -0,0 +1,596 @@
 +'use strict';
 +
 +const element = (id) => document.getElementById(id);
@@ -974,6 +1328,7 @@ index 0000000..1334638
 +let motionPending = false;
 +let acceptedMotionMessage;
 +let actCommandPending = false;
++let actRequestError;
 +const modelSelect = element('act-model');
 +
 +function notice(text, failed = false) {
@@ -988,6 +1343,7 @@ index 0000000..1334638
 +    element('connection').textContent = 'ROS 연결됨';
 +    refresh();
 +    loadActModels();
++    encoderGraph.select(modelSelect.value, socket);
 +    cameraPreviews.forEach(connectCamera);
 +  };
 +  socket.onclose = () => {
@@ -995,6 +1351,8 @@ index 0000000..1334638
 +    for (const request of pending.values()) request.reject(Error('ROS connection closed.'));
 +    pending.clear();
 +    lastStatus = undefined;
++    encoderGraph.state(undefined);
++    encoderGraph.select(modelSelect.value);
 +    cameraPreviews.forEach(disconnectCamera);
 +    updateButtons();
 +    setTimeout(connect, 1500);
@@ -1002,6 +1360,10 @@ index 0000000..1334638
 +  socket.onmessage = ({data}) => {
 +    let response;
 +    try { response = JSON.parse(data); } catch { return; }
++    if (response.op === 'publish') {
++      encoderGraph.ingest(response.topic, response.msg);
++      return;
++    }
 +    const request = pending.get(response.id);
 +    if (!request || !['service_response', 'status'].includes(response.op)) return;
 +    pending.delete(response.id);
@@ -1062,8 +1424,8 @@ index 0000000..1334638
 +}
 +
 +const motionPoses = {
-+  ready: ['ready'], swing_test: ['ready', 'swing'], open: [], close: [],
-+  measure_delay: [], reset: ['reset'], throw: ['ready', 'swing', 'reset'],
++  ready: ['ready'], act_home: [], swing_end: ['swing'], swing_test: ['ready', 'swing'], open: [], close: [],
++  measure_delay: [], reset: [], throw: ['ready', 'swing', 'reset'],
 +};
 +const poseLabels = {ready: '준비 자세', swing: '스윙 끝 자세', reset: '초기 자세'};
 +
@@ -1127,7 +1489,6 @@ index 0000000..1334638
 +    !status.hardware_enabled || !status.release_enabled ? '실물 릴리스 활성화가 필요합니다.' :
 +    status.leader_mode ? '추론 전용 OMX 모드로 전환하세요.' :
 +    status.owner !== 'act' ? 'ACT에 제어권을 반환하세요.' :
-+    references.length < 2 ? '빈 그리퍼와 탁구공 파지 기준을 모두 등록하세요.' :
 +    motionPoses.throw.some((name) => !status.poses[name]) ? '준비·스윙 끝·초기 자세를 저장하세요.' :
 +    busy ? '현재 동작이 끝날 때까지 기다리세요.' : editing ? '변경한 설정을 저장하세요.' : '';
 +  const autoButton = element('throw-auto');
@@ -1175,13 +1536,17 @@ index 0000000..1334638
 +  const actRunning = Boolean(status?.act_running);
 +  element('act-start').disabled = status?.leader_mode || !status || status.owner !== 'act' || busy ||
 +    actRunning || actCommandPending || !status.joint_state_ready || !modelSelect.value;
++  modelSelect.disabled = actRunning || actCommandPending;
 +  element('act-stop').disabled = !actRunning || actCommandPending;
 +  element('act-reload').disabled = !connected || actCommandPending;
 +  element('act-status').textContent = !status ? 'ROS 연결 대기 중'
-+    : actRunning ? (status.act_policy_started === false ? 'ACT 시작 준비 중 · 그리퍼 열림 확인' : 'ACT 추론 실행 중')
++    : actRunning ? (status.act_stage || 'ACT 추론 실행 중')
 +    : status.owner === 'direct' ? 'ROS 2 직접 제어 중 · ACT 시작 차단'
 +    : status.leader_mode ? '추론 전용 OMX 모드를 선택하세요.'
 +    : !status.joint_state_ready ? 'OMX-F 관절값 수신 대기 중 (/joint_states)' : 'ACT 추론 대기 중';
++  const actError = element('act-error');
++  actError.textContent = actRequestError || status?.act_error || '';
++  actError.hidden = !actError.textContent;
 +  element('dry').disabled = !status || busy || status.dry_run;
 +  element('live').disabled = !status?.hardware_enabled || busy || !status.dry_run ||
 +    status.owner !== 'direct' || !status.joint_state_ready || !status.geometry_ready;
@@ -1203,6 +1568,7 @@ index 0000000..1334638
 +      modelSelect.add(new Option(path.split('/outputs/train/').pop(), path));
 +    }
 +    if (paths.includes(selected)) modelSelect.value = selected;
++    encoderGraph.select(modelSelect.value, socket);
 +  } catch (error) {
 +    notice(error.message, true);
 +  } finally {
@@ -1210,36 +1576,45 @@ index 0000000..1334638
 +  }
 +}
 +
-+async function runActCommand(send) {
++async function runActCommand(send, onSuccess) {
++  actRequestError = undefined;
 +  actCommandPending = true;
 +  updateButtons();
 +  try {
 +    const response = await send();
 +    if (!response?.success) throw Error(response?.message || 'ACT 명령이 실패했습니다.');
++    onSuccess?.();
 +    notice(response.message);
 +  } catch (error) {
++    actRequestError = error.message;
 +    notice(error.message, true);
 +  } finally {
 +    actCommandPending = false;
++    updateButtons();
 +    refresh();
 +  }
 +}
 +
 +element('act-form').onsubmit = (event) => {
 +  event.preventDefault();
-+  runActCommand(() => service('start_act', 'physical_ai_interfaces/srv/SendCommand', {
-+    command: 2,
-+    task_info: {
-+      policy_path: modelSelect.value,
-+      task_instruction: [element('act-instruction').value.trim()],
-+      fps: element('act-fps').valueAsNumber,
-+    },
-+  }));
++  const parameters = [
++    {name: 'policy_path', value: {type: 4, string_value: modelSelect.value}},
++    {name: 'instruction', value: {type: 4, string_value: element('act-instruction').value.trim()}},
++    {name: 'fps', value: {type: 2, integer_value: element('act-fps').valueAsNumber}},
++  ];
++  runActCommand(async () => {
++    const response = await service('start_filtered_act', 'rcl_interfaces/srv/SetParametersAtomically', {parameters});
++    return {success: response?.result?.successful, message: response?.result?.reason};
++  }, () => encoderGraph.begin());
 +};
 +element('act-stop').onclick = () => runActCommand(
 +  () => service('stop_act', 'std_srvs/srv/Trigger'));
 +element('act-reload').onclick = loadActModels;
-+modelSelect.onchange = updateButtons;
++modelSelect.onchange = () => {
++  encoderGraph.select(modelSelect.value, socket);
++  encoderGraph.state(lastStatus);
++  updateButtons();
++};
 +
 +function renderMeasuredJoints(status) {
 +  const line = element('joint-state');
@@ -1269,6 +1644,7 @@ index 0000000..1334638
 +  try {
 +    const status = JSON.parse(await trigger('status'));
 +    lastStatus = status;
++    encoderGraph.state(status);
 +    element('owner').textContent = status.owner === 'act' ? 'ACT' : 'ROS 2 직접 제어';
 +    element('phase').textContent = status.phase;
 +    element('mode').textContent = status.dry_run ? 'Dry Run' : '실물 테스트';
@@ -1306,7 +1682,7 @@ index 0000000..1334638
 +    element('delay').textContent = status.measured_delay_ms == null
 +      ? '개방 지연 측정값 없음'
 +      : `그리퍼 움직임 감지까지 약 ${status.measured_delay_ms} ms`;
-+    if (!editing) for (const input of form.querySelectorAll('input')) input.value = status.settings[input.name];
++    if (!editing) for (const input of form.querySelectorAll('input, select')) input.value = status.settings[input.name];
 +    if (status.message !== refresh.previousMessage) notice(status.message);
 +    refresh.previousMessage = status.message;
 +  } catch (error) {
@@ -1418,7 +1794,7 @@ index 0000000..1334638
 +  };
 +}
 +async function setAutoThrow(enable) {
-+  if (enable && !window.confirm('파지가 확인되면 실물 투척합니다. 닫힌 그리퍼로 같은 자세에서 30초간 파지가 확인되지 않으면 그리퍼를 열어 재집기를 한 번 시도합니다. 팔과 공의 이동 범위를 비웠습니까?')) return;
++  if (enable && !window.confirm('파지가 확인되면 실물 투척합니다. 닫힌 그리퍼로 같은 자세에서 설정한 시간 동안 파지가 확인되지 않으면 그리퍼를 열어 재집기를 한 번 시도합니다. 팔과 공의 이동 범위를 비웠습니까?')) return;
 +  autoRequestError = undefined;
 +  try {
 +    const response = await service('auto_grasp_throw', 'std_srvs/srv/SetBool', {data: enable});
@@ -1532,6 +1908,309 @@ index 0000000..1334638
 +
 +readBringup();
 +setInterval(readBringup, 1000);
+diff --git a/physical_ai_manager/omx-throw/swing-preview.js b/physical_ai_manager/omx-throw/swing-preview.js
+new file mode 100644
+index 0000000..6ea207d
+--- /dev/null
++++ b/physical_ai_manager/omx-throw/swing-preview.js
+@@ -0,0 +1,115 @@
++'use strict';
++
++const swingPlayer = (() => {
++  const canvas = document.getElementById('swing-canvas');
++  const context = canvas.getContext('2d');
++  const timeline = document.getElementById('swing-time');
++  const clock = document.getElementById('swing-clock');
++  let plan;
++  let view;
++  let animation;
++
++  function ballAt(t) {
++    const {release_position: position, release_velocity: velocity, gravity} = plan;
++    return position.map((p, i) => p + velocity[i] * t - (i === 2 ? gravity * t * t / 2 : 0));
++  }
++
++  function line(points, color, width = 2, dashed = false) {
++    context.beginPath();
++    context.strokeStyle = color;
++    context.lineWidth = width;
++    context.setLineDash(dashed ? [6, 6] : []);
++    points.forEach(([x, y], i) => i ? context.lineTo(x, y) : context.moveTo(x, y));
++    context.stroke();
++    context.setLineDash([]);
++  }
++
++  function dot([x, y], radius, fill) {
++    context.fillStyle = fill;
++    context.beginPath();
++    context.arc(x, y, radius, 0, Math.PI * 2);
++    context.fill();
++  }
++
++  function draw(t) {
++    const frame = plan.frames.findLast((sample) => sample[0] <= t) || plan.frames[0];
++    const {project, arc, left, right} = view;
++    context.clearRect(0, 0, canvas.width, canvas.height);
++    line([project([left, plan.floor], true), project([right, plan.floor], true)], '#8ba4aa');
++    line(arc, '#c47725', 2, true);
++    dot(project(plan.release_position), 4, '#c47725');
++
++    const arm = frame[1].map((point) => project(point));
++    line(arm, '#34647a', 11);
++    arm.slice(1, -1).forEach((point) => dot(point, 5, '#17394b'));
++    const tip = arm.at(-1);
++    const wrist = arm.at(-2);
++    const angle = Math.atan2(tip[1] - wrist[1], tip[0] - wrist[0]);
++    const fraction = (frame[2] - plan.closed) / (plan.open - plan.closed);
++    const opening = 3 + 12 * Math.max(0, Math.min(1, fraction));
++    for (const side of [-1, 1]) {
++      line([wrist, [
++        tip[0] - Math.sin(angle) * opening * side,
++        tip[1] + Math.cos(angle) * opening * side,
++      ]], '#163d52', 3);
++    }
++    if (t <= plan.release_at + plan.flight_time) {
++      dot(t < plan.release_at ? tip : project(ballAt(t - plan.release_at)), 6, '#e48c32');
++    }
++    const labels = {READY: '준비', SWING: '스윙', RELEASE: '릴리스',
++      FOLLOW_THROUGH: '감속', RESET: '복귀'};
++    const planned = plan.phases.findLast(([at]) => at <= t)?.[1];
++    const stage = t >= plan.open_at && t < plan.release_at ? '그리퍼 개방 시작' : labels[planned];
++    const ballStage = t < plan.release_at ? '' :
++      t < plan.release_at + plan.flight_time ? ' · 공 비행' : ' · 예상 착지';
++    clock.textContent = `${t.toFixed(2)}초 · ${stage}${ballStage}`;
++    timeline.value = t;
++  }
++
++  function replay() {
++    cancelAnimationFrame(animation);
++    const start = performance.now();
++    const advance = (now) => {
++      const time = Math.min(Number(timeline.max), (now - start) / 1000);
++      draw(time);
++      if (time < Number(timeline.max)) animation = requestAnimationFrame(advance);
++    };
++    animation = requestAnimationFrame(advance);
++  }
++
++  timeline.oninput = () => {
++    cancelAnimationFrame(animation);
++    draw(timeline.valueAsNumber);
++  };
++  document.getElementById('swing-play').onclick = replay;
++
++  return {
++    show(data) {
++      plan = data;
++      const [vx, vy] = plan.release_velocity;
++      const horizontal = Math.hypot(vx, vy);
++      const axis = horizontal > 0.001 ? [vx / horizontal, vy / horizontal] : [1, 0];
++      const side = ([x, y, z]) => [x * axis[0] + y * axis[1], z];
++      const arc = Array.from({length: 41}, (_, i) => ballAt(plan.flight_time * i / 40));
++      const sidePoints = plan.frames.flatMap((sample) => sample[1].map(side)).concat(arc.map(side));
++      const left = Math.min(...sidePoints.map(([x]) => x)) - .06;
++      const right = Math.max(...sidePoints.map(([x]) => x)) + .06;
++      const bottom = Math.min(plan.floor, ...sidePoints.map(([, z]) => z)) - .04;
++      const top = Math.max(...sidePoints.map(([, z]) => z)) + .04;
++      const scale = Math.min((canvas.width - 48) / (right - left), (canvas.height - 48) / (top - bottom));
++      const xOffset = (canvas.width - (right - left) * scale) / 2;
++      const yOffset = (canvas.height - (top - bottom) * scale) / 2;
++      const project = (point, projected = false) => {
++        const [x, z] = projected ? point : side(point);
++        return [xOffset + (x - left) * scale, yOffset + (top - z) * scale];
++      };
++      view = {left, right, project, arc: arc.map((point) => project(point))};
++      document.getElementById('swing-player').hidden = false;
++      timeline.max = Math.max(plan.duration, plan.release_at + plan.flight_time);
++      document.getElementById('swing-metrics').textContent =
++        `개방 명령 ${plan.open_at.toFixed(3)}초 · 예상 이탈 ${plan.release_at.toFixed(3)}초 · 이탈 속도 ${Math.hypot(...plan.release_velocity).toFixed(2)} m/s · 예상 수평 비행 거리 ${(horizontal * plan.flight_time * 100).toFixed(1)} cm`;
++      draw(0);
++      replay();
++    },
++  };
++})();
+diff --git a/physical_ai_server/physical_ai_server/grasp_detection.py b/physical_ai_server/physical_ai_server/grasp_detection.py
+new file mode 100644
+index 0000000..effeb47
+--- /dev/null
++++ b/physical_ai_server/physical_ai_server/grasp_detection.py
+@@ -0,0 +1,99 @@
++"""Reference-image validation for the OMX wrist camera grasp region."""
++
++import os
++import tempfile
++from pathlib import Path
++
++import cv2
++import numpy as np
++
++
++class GraspDetector:
++    def __init__(self, file):
++        self.file = file
++        self.references = {}
++        if file.is_file():
++            try:
++                with np.load(file, allow_pickle=False) as data:
++                    for label in ('empty', 'held'):
++                        if label not in data:
++                            continue
++                        image = data[label]
++                        angle = float(data[f'{label}_angle'])
++                        if image.shape == (64, 64) and image.dtype == np.uint8 and np.isfinite(angle):
++                            self.references[label] = image, angle
++            except (OSError, ValueError, KeyError):
++                self.references.clear()
++
++    @staticmethod
++    def crop(data):
++        try:
++            gray = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE)
++        except cv2.error as error:
++            raise ValueError('그리퍼 카메라 영상을 읽을 수 없습니다.') from error
++        if gray is None:
++            raise ValueError('그리퍼 카메라 영상을 읽을 수 없습니다.')
++        height, width = gray.shape
++        region = gray[height * 3 // 10:height * 7 // 10, width * 3 // 10:width * 7 // 10]
++        return cv2.resize(region, (64, 64), interpolation=cv2.INTER_AREA)
++
++    @staticmethod
++    def distance(a, b):
++        return float(cv2.absdiff(a, b).mean()) / 255
++
++    def check_references(self):
++        if not all(label in self.references for label in ('empty', 'held')):
++            raise ValueError('빈 그리퍼와 탁구공을 잡은 카메라 기준을 각각 저장하세요.')
++        empty, empty_angle = self.references['empty']
++        held, held_angle = self.references['held']
++        if abs(empty_angle - held_angle) > .14:
++            raise ValueError('두 기준의 그리퍼 각도를 비슷하게 맞춘 뒤 다시 저장하세요.')
++        if self.distance(empty, held) < .055:
++            raise ValueError('두 기준 영상이 너무 비슷합니다. 공이 카메라 중앙에 보이도록 다시 저장하세요.')
++
++    def capture(self, label, data, angle):
++        image = self.crop(data)
++        references = self.references | {label: (image, angle)}
++        self.file.parent.mkdir(parents=True, exist_ok=True)
++        with tempfile.NamedTemporaryFile(dir=self.file.parent, delete=False) as out:
++            temporary = Path(out.name)
++            try:
++                values = {}
++                for key, (reference, position) in references.items():
++                    values[key] = reference
++                    values[f'{key}_angle'] = position
++                np.savez_compressed(out, **values)
++                out.flush()
++                os.replace(temporary, self.file)
++            finally:
++                temporary.unlink(missing_ok=True)
++        self.references = references
++
++    @staticmethod
++    def matches_distances(held, empty, image_max=.14, empty_margin=.025):
++        return held <= image_max and empty - held >= empty_margin and held < .65 * empty
++
++    def classify(self, data, angle, *, image_max=.14, empty_margin=.025, angle_limit=.10):
++        held, held_angle = self.references['held']
++        image = self.crop(data)
++        positive = self.distance(image, held)
++        negative = self.distance(image, self.references['empty'][0])
++        angle_error = abs(angle - held_angle)
++        matches = angle_error <= angle_limit and self.matches_distances(
++            positive, negative, image_max, empty_margin,
++        )
++        detail = (
++            f'영상 차이 · 파지 {positive:.3f}, 빈 상태 {negative:.3f} · '
++            f'그리퍼 {angle:.3f}, 기준 {held_angle:.3f} rad '
++            f'(차이 {angle_error:.3f} / 허용 {angle_limit:.3f})'
++        )
++        retry_candidate = (not matches and angle_error <= .10
++                           and positive <= .28 and negative - positive >= .10)
++        return matches, retry_candidate, detail
++
++    def evaluate(self, data, angle, **limits):
++        matches, _, detail = self.classify(data, angle, **limits)
++        return matches, detail
++
++    def matches(self, data, angle, **limits):
++        return self.evaluate(data, angle, **limits)[0]
+diff --git a/physical_ai_server/physical_ai_server/inference/act_joint_filters.py b/physical_ai_server/physical_ai_server/inference/act_joint_filters.py
+new file mode 100644
+index 0000000..4f9f28b
+--- /dev/null
++++ b/physical_ai_server/physical_ai_server/inference/act_joint_filters.py
+@@ -0,0 +1,71 @@
++"""Independent command filters for the six OMX ACT outputs."""
++
++from collections import deque
++import math
++import time
++
++import torch
++
++
++def validate_joint_filters(settings):
++    if not isinstance(settings, list) or len(settings) != 6:
++        raise ValueError('J1~J5와 그리퍼의 필터 설정 6개가 필요합니다.')
++    checked = []
++    for index, setting in enumerate(settings, start=1):
++        if not isinstance(setting, dict):
++            raise ValueError(f'관절 {index} 필터 설정을 확인하세요.')
++        mode, value = setting.get('mode'), setting.get('value')
++        if mode == 'off':
++            checked.append((mode, None))
++            continue
++        if type(value) not in (int, float) or not math.isfinite(value):
++            raise ValueError(f'관절 {index}의 필터 수치를 확인하세요.')
++        if mode == 'temporal' and -.08 <= value <= .10:
++            checked.append((mode, float(value)))
++        elif mode == 'lowpass' and .1 <= value <= 15:
++            checked.append((mode, float(value)))
++        elif mode == 'average' and value in range(2, 16):
++            checked.append((mode, int(value)))
++        else:
++            raise ValueError(f'관절 {index} 필터의 종류 또는 수치가 범위를 벗어났습니다.')
++    return tuple(checked)
++
++
++class ActJointFilters:
++    def __init__(self, settings, chunk_size):
++        from lerobot.policies.act.modeling_act import ACTTemporalEnsembler
++
++        self.settings = settings
++        self.temporal = {
++            index: ACTTemporalEnsembler(value, chunk_size)
++            for index, (mode, value) in enumerate(settings) if mode == 'temporal'
++        }
++        self.average = {
++            index: deque(maxlen=value)
++            for index, (mode, value) in enumerate(settings) if mode == 'average'
++        }
++        self.lowpass = {}
++        self.previous_at = None
++
++    def apply(self, actions):
++        if actions.ndim != 3 or actions.shape[-1] != len(self.settings):
++            raise ValueError('ACT 필터는 OMX 관절 목표 6개를 필요로 합니다.')
++        current = actions[:, 0, :].clone()
++        now = time.monotonic()
++        elapsed = now - self.previous_at if self.previous_at is not None else 0.0
++        self.previous_at = now
++        for index, (mode, value) in enumerate(self.settings):
++            if mode == 'temporal':
++                current[:, index] = self.temporal[index].update(actions[:, :, index:index + 1])[:, 0]
++            elif mode == 'lowpass':
++                target = current[:, index]
++                if index in self.lowpass:
++                    alpha = -math.expm1(-2 * math.pi * value * elapsed)
++                    target = torch.lerp(self.lowpass[index], target, alpha)
++                current[:, index] = target
++                self.lowpass[index] = target.clone()
++            elif mode == 'average':
++                history = self.average[index]
++                history.append(current[:, index].clone())
++                current[:, index] = torch.stack(tuple(history)).mean(dim=0)
++        return current
 diff --git a/physical_ai_server/physical_ai_server/inference/omx_waypoint_trajectory.py b/physical_ai_server/physical_ai_server/inference/omx_waypoint_trajectory.py
 new file mode 100644
 index 0000000..7dfc449
@@ -1683,10 +2362,10 @@ index 0000000..7dfc449
 +        )
 diff --git a/physical_ai_server/physical_ai_server/throw_controller.py b/physical_ai_server/physical_ai_server/throw_controller.py
 new file mode 100644
-index 0000000..a921b0b
+index 0000000..4c1533e
 --- /dev/null
 +++ b/physical_ai_server/physical_ai_server/throw_controller.py
-@@ -0,0 +1,1028 @@
+@@ -0,0 +1,1159 @@
 +"""OMX-F taught-pose throw planning and ROS 2 action ownership."""
 +
 +from collections.abc import Callable
@@ -1716,10 +2395,14 @@ index 0000000..a921b0b
 +
 +
 +JOINTS = ('joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'gripper_joint_1')
-+GRASP_RETRY_DELAY = 30.0
++# Median initial joint positions across the 54 pingpong ACT episodes.
++PINGPONG_ACT_START = np.array([.058, -1.466, 1.467, .303, -.033, .676])
 +ACTION = '/arm_controller/follow_joint_trajectory'
 +ACT_TOPIC = '/leader/joint_trajectory'
 +TICK_RADIANS = math.pi / 2048
++GRASP_TARGET_RAD = .152
++GRASP_TOLERANCE_RAD = .008
++ACT_MIN_OPEN_CLEARANCE_M = .05
 +LOWER = np.array([-math.pi * 1.5, (830 - 2048) * TICK_RADIANS, -math.pi / 2,
 +                  -math.radians(100), -math.pi, 0.0])
 +UPPER = np.array([math.pi * 2, (3129 - 2048) * TICK_RADIANS, (3140 - 2048) * TICK_RADIANS,
@@ -1728,13 +2411,40 @@ index 0000000..a921b0b
 +    'speed': 0.25, 'release_fraction': 0.50, 'release_delay_ms': 0.0,
 +    'table_height_m': 0.0, 'clearance_m': 0.025, 'open_position': 0.92,
 +    'closed_position': 0.17,
++    'grasp_image_max': .14, 'grasp_empty_margin': .025, 'grasp_angle_rad': .10,
++    'act_gripper_snap': 0.0, 'act_gripper_close_rad': .10, 'act_gripper_close_s': .60,
++    'grasp_hold_s': .45, 'grasp_retry_s': 30.0, 'grasp_retry_enabled': 0.0,
 +}
 +SETTING_BOUNDS = {
 +    'speed': (0.05, 2.0), 'release_fraction': (0.20, 0.80),
 +    'release_delay_ms': (0.0, 500.0), 'table_height_m': (-0.10, 0.10),
 +    'clearance_m': (0.015, 0.10), 'open_position': (0.0, 1.1),
 +    'closed_position': (0.0, 1.1),
++    'grasp_image_max': (.05, .30), 'grasp_empty_margin': (.02, .35),
++    'act_gripper_snap': (0.0, 1.0), 'act_gripper_close_rad': (0.0, .13),
++    'act_gripper_close_s': (0.0, 5.0),
++    'grasp_angle_rad': (.02, .22), 'grasp_hold_s': (.35, 3.0),
++    'grasp_retry_s': (5.0, 180.0), 'grasp_retry_enabled': (0.0, 1.0),
 +}
++
++
++@dataclass
++class ActGripperSnap:
++    open_angle: float
++    close_angle: float
++    target: float | None = None
++
++    def update(self, requested, measured):
++        if not math.isfinite(requested) or not math.isfinite(measured):
++            raise ValueError('ACT 그리퍼 목표 또는 실측값을 확인하세요.')
++        span = self.open_angle - self.close_angle
++        if requested <= self.close_angle + .35 * span:
++            self.target = self.close_angle
++        elif requested >= self.close_angle + .65 * span:
++            self.target = self.open_angle
++        elif self.target is None:
++            self.target = min(self.open_angle, max(self.close_angle, measured))
++        return self.target
 +
 +
 +def duration_message(seconds):
@@ -1809,7 +2519,7 @@ index 0000000..a921b0b
 +        if [name for name, _, _, axis in self.chain if axis is not None] != list(JOINTS[:5]):
 +            raise ValueError('Unexpected joint order in OMX robot description.')
 +
-+    def arm_points(self, q):
++    def _forward_kinematics(self, q):
 +        rotation = np.eye(3)
 +        point = np.zeros(3)
 +        points = [point]
@@ -1819,7 +2529,17 @@ index 0000000..a921b0b
 +            if axis is not None:
 +                rotation = rotation @ axis_rotation(axis, q[JOINTS.index(name)])
 +            points.append(point)
-+        return np.asarray(points)
++        return np.asarray(points), rotation
++
++    def arm_points(self, q):
++        return self._forward_kinematics(q)[0]
++
++    def tool_transform(self, q):
++        points, rotation = self._forward_kinematics(q)
++        transform = np.eye(4)
++        transform[:3, :3] = rotation
++        transform[:3, 3] = points[-1]
++        return transform
 +
 +    def lowest_arm_point(self, points):
 +        index = int(np.argmin(points[3:, 2])) + 3
@@ -1889,16 +2609,24 @@ index 0000000..a921b0b
 +        ready = check_position(poses['ready'], '저장한 준비 자세').copy()
 +        ready[5] = cursor[5]
 +        boundaries.append(('READY', ready, False))
-+    if mode in ('swing_test', 'throw'):
++    if mode in ('swing_end', 'swing_test', 'throw'):
 +        swing = check_position(poses['swing'], '저장한 스윙 끝 자세').copy()
 +        swing[5] = cursor[5]
-+        if np.max(np.abs(swing[:5] - ready[:5])) < .02:
++        if mode != 'swing_end' and np.max(np.abs(swing[:5] - ready[:5])) < .02:
 +            raise ValueError('Teach different READY and SWING arm poses.')
 +        boundaries.append(('SWING', swing, mode == 'throw'))
-+    if mode in ('reset', 'throw'):
++    if mode == 'reset':
++        home_steps = json.loads(os.environ.get('OMX_INFERENCE_HOME_STEPS') or '[]')
++        if not home_steps:
++            raise ValueError('추론 모드 초기 자세 설정이 없습니다. OMX 매니저를 다시 시작하세요.')
++        boundaries.extend(('RESET', check_position(step, '추론 모드 초기 자세'), False)
++                          for step in home_steps)
++    if mode == 'throw':
 +        reset = check_position(poses['reset'], '저장한 초기 자세').copy()
-+        reset[5] = settings['open_position'] if mode == 'throw' else cursor[5]
++        reset[5] = settings['open_position']
 +        boundaries.append(('RESET', reset, False))
++    if mode == 'act_home':
++        boundaries.append(('ACT_HOME', PINGPONG_ACT_START, False))
 +    if mode in ('open', 'close', 'measure'):
 +        target = cursor.copy()
 +        target[5] = settings['closed_position'] if mode == 'close' else settings['open_position']
@@ -1957,9 +2685,10 @@ index 0000000..a921b0b
 +        self.act_ready = act_ready
 +        self.retry_act = retry_act
 +        self.recovery = None
-+        self.recovery_used = False
 +        self.ambiguous_since = None
 +        self.ambiguous_position = None
++        self.approach_open_angle = None
++        self.reset_act_gripper_approach()
 +        self.leader_mode = False
 +        self.hardware_enabled = os.environ.get('OMX_THROW_ENABLE_HARDWARE') == '1'
 +        self.release_enabled = os.environ.get('OMX_THROW_ENABLE_RELEASE') == '1'
@@ -1973,7 +2702,7 @@ index 0000000..a921b0b
 +        self.auto_started_act = False
 +        self.auto_message = '수동 제어'
 +        self.camera_frame = None
-+        self.checked_frame_at = None
++        self.checked_sample_at = None
 +        self.match_started_at = None
 +        self.match_count = 0
 +        self.match_angle = None
@@ -2022,6 +2751,8 @@ index 0000000..a921b0b
 +            'save_open': lambda: self.save_gripper('open_position'),
 +            'save_closed': lambda: self.save_gripper('closed_position'),
 +            'ready': lambda: self.run('ready'), 'swing_test': lambda: self.run('swing_test'),
++            'act_home': lambda: self.run('act_home'),
++            'swing_end': lambda: self.run('swing_end'),
 +            'open': lambda: self.run('open'), 'close': lambda: self.run('close'),
 +            'throw': lambda: self.run('throw'), 'reset': lambda: self.run('reset'),
 +            'measure_delay': lambda: self.run('measure'), 'stop': self.stop,
@@ -2078,6 +2809,12 @@ index 0000000..a921b0b
 +            lo, hi = SETTING_BOUNDS[name]
 +            if not isinstance(value, (int, float)) or not math.isfinite(value) or not lo <= value <= hi:
 +                raise ValueError(f'{name} must be in [{lo}, {hi}].')
++        if settings['grasp_retry_enabled'] not in (0.0, 1.0):
++            raise ValueError('재집기 사용 여부는 켜기 또는 끄기로 설정하세요.')
++        if settings['act_gripper_snap'] not in (0.0, 1.0):
++            raise ValueError('ACT 그리퍼 즉시 개폐는 켜기 또는 끄기로 설정하세요.')
++        if settings['act_gripper_snap'] and settings['open_position'] < GRASP_TARGET_RAD + .12:
++            raise ValueError('즉시 개폐를 사용하려면 그리퍼 열림 목표를 0.272 rad 이상으로 저장하세요.')
 +        if settings['closed_position'] >= settings['open_position']:
 +            raise ValueError('OMX gripper open position must be above closed position.')
 +
@@ -2091,6 +2828,76 @@ index 0000000..a921b0b
 +        finally:
 +            temporary.unlink(missing_ok=True)
 +        self.settings, self.poses = settings, poses
++
++    def reset_act_gripper_approach(self):
++        self.act_gripper_approach = 'opening'
++        self.act_gripper_command_at = None
++
++    def guard_act_gripper_opening(self, action, joint_order):
++        if not self.joint_state_ready():
++            return None, 'ACT 명령 대기 · 최신 관절값 필요'
++        if self.geometry is None:
++            return None, 'ACT 명령 대기 · 로봇 모델 수신 필요'
++
++        indices = [joint_order.index(joint) for joint in JOINTS]
++        target = np.asarray(action, dtype=float)[indices]
++        measured = self.state[1]
++        if not np.all(np.isfinite(target)):
++            raise ValueError('ACT 관절 목표에 유효하지 않은 값이 있습니다.')
++        table_height = self.settings['table_height_m']
++        height = float(self.geometry.arm_points(measured)[-1, 2]) - table_height
++        goal_height = float(self.geometry.arm_points(target)[-1, 2]) - table_height
++        boundary = ACT_MIN_OPEN_CLEARANCE_M + 1e-9
++        open_angle = self.settings['open_position']
++        guarded = action.copy()
++
++        if self.act_gripper_approach == 'opening':
++            if height <= boundary:
++                guarded[indices[5]] = measured[5]
++                if goal_height <= height:
++                    guarded[indices[:5]] = measured[:5]
++                return guarded, 'ACT 접근 준비 · 작업면 위 5 cm를 넘어야 그리퍼를 열 수 있습니다.'
++            if measured[5] < open_angle - .04:
++                guarded[indices[:5]] = measured[:5]
++                guarded[indices[5]] = open_angle
++                return guarded, 'ACT 접근 전 그리퍼 열림 확인 중'
++            self.act_gripper_approach = 'approaching'
++
++        if self.act_gripper_approach == 'approaching':
++            if height > boundary:
++                guarded[indices[5]] = measured[5]
++                return guarded, f'ACT 열린 그리퍼로 접근 중 · 작업면 위 {height * 100:.1f} cm'
++            if target[5] < measured[5]:
++                self.act_gripper_approach = 'grasping'
++
++        if target[5] > measured[5] and min(height, goal_height) <= boundary:
++            guarded[indices[5]] = measured[5]
++            return guarded, (f'ACT 그리퍼 열림 제한 · 작업면 위 실측 {height * 100:.1f} cm, '
++                             f'목표 {goal_height * 100:.1f} cm (5 cm 이하 제한)')
++        return action, None
++
++    def limit_act_gripper_closing(self, action, joint_order, fps):
++        now = time.monotonic()
++        period = 1.0 / max(1, fps)
++        elapsed = period if self.act_gripper_command_at is None else now - self.act_gripper_command_at
++        self.act_gripper_command_at = now
++        duration = self.settings['act_gripper_close_s']
++        if duration == 0:
++            return action
++        index = joint_order.index('gripper_joint_1')
++        measured = float(self.state[1][5])
++        if action[index] >= measured:
++            return action
++        stroke = self.settings['open_position'] - self.settings['act_gripper_close_rad']
++        max_step = min(2 * period, elapsed) * max(0.0, stroke) / duration
++        limited = action.copy()
++        limited[index] = max(float(action[index]), measured - max_step)
++        return limited
++
++    def act_gripper_snap(self):
++        if not self.settings['act_gripper_snap']:
++            return None
++        return ActGripperSnap(self.settings['open_position'], self.settings['act_gripper_close_rad'])
 +
 +    def configure(self, request, response):
 +        try:
@@ -2299,8 +3106,9 @@ index 0000000..a921b0b
 +        self.match_count = 0
 +        self.match_started_at = None
 +        self.match_angle = None
-+        self.checked_frame_at = None
++        self.checked_sample_at = None
 +        self.ambiguous_since = self.ambiguous_position = None
++        self.approach_open_angle = None
 +
 +    def set_auto_throw(self, request, response):
 +        if not request.data:
@@ -2318,15 +3126,10 @@ index 0000000..a921b0b
 +                raise ValueError('실물 투척과 릴리스를 활성화한 매니저에서 실행하세요.')
 +            if not all(name in self.poses for name in ('ready', 'swing', 'reset')):
 +                raise ValueError('준비·스윙 끝·초기 자세를 먼저 저장하세요.')
-+            if self.camera_frame is None or time.monotonic() - self.camera_frame[0] > .5:
-+                raise ValueError('그리퍼 카메라 영상을 확인하세요.')
-+            self.grasp_detector.check_references()
 +            self.disarm_auto('자동 투척 대기 · 파지 확인 시 1회 실행')
 +            self.auto_selected = True
-+            self.recovery_used = False
 +            self.pose_save_unlocked = False
 +            self.auto_armed = True
-+            self.checked_frame_at = self.camera_frame[0]
 +            response.success = True
 +            response.message = self.auto_message
 +        except ValueError as error:
@@ -2334,10 +3137,12 @@ index 0000000..a921b0b
 +            response.message = str(error)
 +        return response
 +
-+    def grasp_matches(self, now):
-+        return (self.camera_frame is not None and now - self.camera_frame[0] <= .5
-+                and self.joint_state_ready()
-+                and self.grasp_detector.matches(self.camera_frame[1], self.state[1][5]))
++    @staticmethod
++    def grasp_angle_matches(angle):
++        return GRASP_TARGET_RAD - GRASP_TOLERANCE_RAD <= angle <= GRASP_TARGET_RAD + GRASP_TOLERANCE_RAD
++
++    def grasp_matches(self):
++        return self.joint_state_ready() and self.grasp_angle_matches(float(self.state[1][5]))
 +
 +    def watch_auto_grasp(self, now):
 +        if self.auto_started_act and not self.act_running():
@@ -2352,60 +3157,60 @@ index 0000000..a921b0b
 +        if not self.act_ready():
 +            self.auto_message = '자동 투척 대기 · ACT 준비 중 (그리퍼 열림 확인 후 시작)'
 +            return
-+        if self.camera_frame is None or now - self.camera_frame[0] > .5:
++        if not self.joint_state_ready():
 +            self.match_started_at = self.match_angle = None
 +            self.match_count = 0
 +            self.ambiguous_since = self.ambiguous_position = None
-+            self.auto_message = '자동 투척 대기 · 그리퍼 카메라의 새 프레임을 기다립니다.'
++            self.auto_message = '자동 투척 대기 · 최신 관절값을 받지 못했습니다.'
 +            return
-+        frame_at = self.camera_frame[0]
-+        if self.checked_frame_at is not None and frame_at - self.checked_frame_at < .08:
++        sample_at = self.state[0]
++        if self.checked_sample_at is not None and sample_at - self.checked_sample_at < .08:
 +            return
-+        self.checked_frame_at = frame_at
++        self.checked_sample_at = sample_at
 +        try:
-+            if not self.joint_state_ready():
-+                self.match_started_at = self.match_angle = None
-+                self.match_count = 0
-+                self.ambiguous_since = self.ambiguous_position = None
-+                self.auto_message = '자동 투척 대기 · 최신 관절값을 받지 못했습니다.'
-+                return
 +            angle = float(self.state[1][5])
-+            matches, retry_candidate, detail = self.grasp_detector.classify(self.camera_frame[1], angle)
-+            if not matches:
++            open_position = self.settings['open_position']
++            if angle >= open_position - .12:
++                self.approach_open_angle = max(angle, self.approach_open_angle or angle)
++            closing_seen = (
++                self.approach_open_angle is not None
++                and self.approach_open_angle - angle >= .10
++                and open_position - angle >= .10
++            )
++            detail = (f'그리퍼 {angle:.3f} rad · 목표 '
++                      f'{GRASP_TARGET_RAD:.3f} ± {GRASP_TOLERANCE_RAD:.3f} rad')
++            if not closing_seen or not self.grasp_angle_matches(angle):
 +                self.match_started_at = self.match_angle = None
 +                self.match_count = 0
-+                self.auto_message = f'파지 미확인 · {detail}'
-+                held_angle = self.grasp_detector.references['held'][1]
-+                closed_near_reference = (
-+                    abs(angle - held_angle) <= .10 and
-+                    self.settings['open_position'] - angle >= .10
-+                )
-+                self.watch_recovery_candidate(frame_at, retry_candidate or closed_near_reference)
++                reason = detail if closing_seen else f'그리퍼 열림 후 닫힘 대기 · {detail}'
++                self.auto_message = f'파지 미확인 · {reason}'
++                self.watch_recovery_candidate(sample_at, closing_seen)
 +                return
 +            self.ambiguous_since = self.ambiguous_position = None
-+            if self.match_angle is None or abs(angle - self.match_angle) > .03:
-+                self.match_started_at = frame_at
++            if self.match_angle is None or abs(angle - self.match_angle) > 2 * TICK_RADIANS:
++                self.match_started_at = sample_at
 +                self.match_angle = angle
 +                self.match_count = 0
 +            self.match_count += 1
-+            held_time = frame_at - self.match_started_at
-+            self.auto_message = f'파지 확인 중 · {held_time:.2f}/0.45초 · {detail}'
-+            if self.match_count >= 5 and held_time >= .45:
++            held_time = sample_at - self.match_started_at
++            hold = self.settings['grasp_hold_s']
++            self.auto_message = f'파지 확인 중 · {held_time:.2f}/{hold:.2f}초 · {detail}'
++            if self.match_count >= 5 and held_time >= hold:
 +                self.claim_and_throw()
 +                self.queued_auto_throw = True
-+                self.auto_message = '카메라 파지 확인 · 자동 투척으로 전환'
++                self.auto_message = '그리퍼 목표 각도 확인 · 자동 투척으로 전환'
 +        except (OSError, ValueError, RuntimeError) as error:
 +            self.disarm_auto(f'자동 투척 해제 · {error}')
 +
-+    def watch_recovery_candidate(self, frame_at, retry_candidate):
-+        if not retry_candidate or self.recovery_used or self.arm_speed is None or self.arm_speed > .12:
++    def watch_recovery_candidate(self, sample_at, retry_candidate):
++        if not retry_candidate or self.arm_speed is None or self.arm_speed > .12:
 +            self.ambiguous_since = self.ambiguous_position = None
 +            return
 +        current = self.state[1]
 +        drift = np.abs(current - self.ambiguous_position) if self.ambiguous_position is not None else None
 +        if drift is None or np.max(drift[:5]) > .06 or drift[5] > .04:
-+            self.ambiguous_since, self.ambiguous_position = frame_at, current.copy()
-+        remaining = GRASP_RETRY_DELAY - (frame_at - self.ambiguous_since)
++            self.ambiguous_since, self.ambiguous_position = sample_at, current.copy()
++        remaining = self.settings['grasp_retry_s'] - (sample_at - self.ambiguous_since)
 +        if remaining > 0:
 +            self.auto_message += f' · 동일 상태 지속 시 재집기까지 {math.ceil(remaining)}초'
 +            return
@@ -2426,9 +3231,8 @@ index 0000000..a921b0b
 +        recovery = self.recovery
 +        if recovery.stage == 'opening':
 +            return
-+        if (not self.joint_state_ready() or self.external_publishers() or
-+                self.camera_frame is None or now - self.camera_frame[0] > .5):
-+            self.finish('재집기 취소 · 카메라, 관절 상태 또는 제어권을 확인하세요.')
++        if not self.joint_state_ready() or self.external_publishers():
++            self.finish('재집기 취소 · 관절 상태 또는 제어권을 확인하세요.')
 +            return
 +        elapsed = now - (self.handoff_at if recovery.stage == 'wait' else recovery.opened_at)
 +        if elapsed >= 3:
@@ -2464,7 +3268,8 @@ index 0000000..a921b0b
 +            except (RuntimeError, ValueError, OSError) as error:
 +                self.finish(f'재집기 실패 · {error}')
 +                return
-+            self.recovery_used = self.auto_armed = True
++            self.approach_open_angle = float(self.state[1][5])
++            self.auto_armed = True
 +            self.auto_message = '그리퍼 개방 확인 · 같은 ACT 추론으로 재집기 시작'
 +
 +    def claim_and_throw(self):
@@ -2503,7 +3308,7 @@ index 0000000..a921b0b
 +        if self.queued_auto_throw:
 +            self.queued_auto_throw = False
 +            try:
-+                if not self.grasp_matches(now):
++                if not self.grasp_matches():
 +                    raise RuntimeError('전환 후 탁구공 파지를 다시 확인하지 못했습니다.')
 +            except (ValueError, RuntimeError) as error:
 +                self.auto_message = f'자동 투척 취소 · {error}'
@@ -2532,8 +3337,8 @@ index 0000000..a921b0b
 +            raise RuntimeError('Wait for the arm action to finish and the joints to settle.')
 +        if not self.dry_run and mode == 'throw' and not self.release_enabled:
 +            raise RuntimeError('Live ball release is disabled. Use Dry Run or the low-speed swing test.')
-+        required = {'ready': ('ready',), 'swing_test': ('ready', 'swing'),
-+                    'throw': ('ready', 'swing', 'reset'), 'reset': ('reset',)}
++        required = {'ready': ('ready',), 'swing_end': ('swing',), 'swing_test': ('ready', 'swing'),
++                    'throw': ('ready', 'swing', 'reset')}
 +        for name in required.get(mode, ()):
 +            if name not in self.poses:
 +                raise RuntimeError(f'Save the {name.upper()} pose first.')
@@ -2690,11 +3495,16 @@ index 0000000..a921b0b
 +                'point': name, 'height_m': height,
 +                'minimum_m': self.settings['table_height_m'] + self.settings['clearance_m'],
 +            }
++        act_running = self.act_running()
++        policy_path = getattr(getattr(self.node, 'inference_manager', None), 'policy_path', None)
 +        return json.dumps({
 +            'table_clearance': clearance,
 +            'owner': 'direct' if self.owns_control else 'act',
-+            'act_running': self.act_running(),
-+            'act_policy_started': self.act_running() and self.act_ready(),
++            'act_running': act_running,
++            'act_stage': getattr(self.node, 'act_stage', None) if act_running else None,
++            'act_error': (str(self.node.act_error) if getattr(self.node, 'act_error', None) else None),
++            'active_policy_path': policy_path if act_running and isinstance(policy_path, str) else None,
++            'act_policy_started': act_running and self.act_ready(),
 +            'leader_mode': self.leader_mode,
 +            'pose_save_unlocked': self.pose_save_unlocked,
 +            'auto_selected': self.auto_selected,
@@ -2715,252 +3525,3 @@ index 0000000..a921b0b
 +            'geometry_ready': self.geometry is not None,
 +            'measured_delay_ms': self.measured_delay_ms,
 +        })
-diff --git a/docker/compose.throw.yml b/docker/compose.throw.yml
-new file mode 100644
-index 0000000..c584b8a
---- /dev/null
-+++ b/docker/compose.throw.yml
-@@ -0,0 +1,12 @@
-+services:
-+  physical_ai_manager:
-+    volumes:
-+      - ../physical_ai_manager/nginx.conf:/etc/nginx/conf.d/default.conf:ro
-+      - ../physical_ai_manager/omx-throw:/usr/share/nginx/html/omx-throw:ro
-+  physical_ai_server:
-+    image: omx-physical-ai-server:1.0.0-throw
-+    build:
-+      context: ./throw-runtime
-+    pull_policy: never
-+    environment:
-+      - OMX_THROW_ENABLED=1
-diff --git a/physical_ai_manager/omx-throw/swing-preview.js b/physical_ai_manager/omx-throw/swing-preview.js
-new file mode 100644
-index 0000000..6ea207d
---- /dev/null
-+++ b/physical_ai_manager/omx-throw/swing-preview.js
-@@ -0,0 +1,115 @@
-+'use strict';
-+
-+const swingPlayer = (() => {
-+  const canvas = document.getElementById('swing-canvas');
-+  const context = canvas.getContext('2d');
-+  const timeline = document.getElementById('swing-time');
-+  const clock = document.getElementById('swing-clock');
-+  let plan;
-+  let view;
-+  let animation;
-+
-+  function ballAt(t) {
-+    const {release_position: position, release_velocity: velocity, gravity} = plan;
-+    return position.map((p, i) => p + velocity[i] * t - (i === 2 ? gravity * t * t / 2 : 0));
-+  }
-+
-+  function line(points, color, width = 2, dashed = false) {
-+    context.beginPath();
-+    context.strokeStyle = color;
-+    context.lineWidth = width;
-+    context.setLineDash(dashed ? [6, 6] : []);
-+    points.forEach(([x, y], i) => i ? context.lineTo(x, y) : context.moveTo(x, y));
-+    context.stroke();
-+    context.setLineDash([]);
-+  }
-+
-+  function dot([x, y], radius, fill) {
-+    context.fillStyle = fill;
-+    context.beginPath();
-+    context.arc(x, y, radius, 0, Math.PI * 2);
-+    context.fill();
-+  }
-+
-+  function draw(t) {
-+    const frame = plan.frames.findLast((sample) => sample[0] <= t) || plan.frames[0];
-+    const {project, arc, left, right} = view;
-+    context.clearRect(0, 0, canvas.width, canvas.height);
-+    line([project([left, plan.floor], true), project([right, plan.floor], true)], '#8ba4aa');
-+    line(arc, '#c47725', 2, true);
-+    dot(project(plan.release_position), 4, '#c47725');
-+
-+    const arm = frame[1].map((point) => project(point));
-+    line(arm, '#34647a', 11);
-+    arm.slice(1, -1).forEach((point) => dot(point, 5, '#17394b'));
-+    const tip = arm.at(-1);
-+    const wrist = arm.at(-2);
-+    const angle = Math.atan2(tip[1] - wrist[1], tip[0] - wrist[0]);
-+    const fraction = (frame[2] - plan.closed) / (plan.open - plan.closed);
-+    const opening = 3 + 12 * Math.max(0, Math.min(1, fraction));
-+    for (const side of [-1, 1]) {
-+      line([wrist, [
-+        tip[0] - Math.sin(angle) * opening * side,
-+        tip[1] + Math.cos(angle) * opening * side,
-+      ]], '#163d52', 3);
-+    }
-+    if (t <= plan.release_at + plan.flight_time) {
-+      dot(t < plan.release_at ? tip : project(ballAt(t - plan.release_at)), 6, '#e48c32');
-+    }
-+    const labels = {READY: '준비', SWING: '스윙', RELEASE: '릴리스',
-+      FOLLOW_THROUGH: '감속', RESET: '복귀'};
-+    const planned = plan.phases.findLast(([at]) => at <= t)?.[1];
-+    const stage = t >= plan.open_at && t < plan.release_at ? '그리퍼 개방 시작' : labels[planned];
-+    const ballStage = t < plan.release_at ? '' :
-+      t < plan.release_at + plan.flight_time ? ' · 공 비행' : ' · 예상 착지';
-+    clock.textContent = `${t.toFixed(2)}초 · ${stage}${ballStage}`;
-+    timeline.value = t;
-+  }
-+
-+  function replay() {
-+    cancelAnimationFrame(animation);
-+    const start = performance.now();
-+    const advance = (now) => {
-+      const time = Math.min(Number(timeline.max), (now - start) / 1000);
-+      draw(time);
-+      if (time < Number(timeline.max)) animation = requestAnimationFrame(advance);
-+    };
-+    animation = requestAnimationFrame(advance);
-+  }
-+
-+  timeline.oninput = () => {
-+    cancelAnimationFrame(animation);
-+    draw(timeline.valueAsNumber);
-+  };
-+  document.getElementById('swing-play').onclick = replay;
-+
-+  return {
-+    show(data) {
-+      plan = data;
-+      const [vx, vy] = plan.release_velocity;
-+      const horizontal = Math.hypot(vx, vy);
-+      const axis = horizontal > 0.001 ? [vx / horizontal, vy / horizontal] : [1, 0];
-+      const side = ([x, y, z]) => [x * axis[0] + y * axis[1], z];
-+      const arc = Array.from({length: 41}, (_, i) => ballAt(plan.flight_time * i / 40));
-+      const sidePoints = plan.frames.flatMap((sample) => sample[1].map(side)).concat(arc.map(side));
-+      const left = Math.min(...sidePoints.map(([x]) => x)) - .06;
-+      const right = Math.max(...sidePoints.map(([x]) => x)) + .06;
-+      const bottom = Math.min(plan.floor, ...sidePoints.map(([, z]) => z)) - .04;
-+      const top = Math.max(...sidePoints.map(([, z]) => z)) + .04;
-+      const scale = Math.min((canvas.width - 48) / (right - left), (canvas.height - 48) / (top - bottom));
-+      const xOffset = (canvas.width - (right - left) * scale) / 2;
-+      const yOffset = (canvas.height - (top - bottom) * scale) / 2;
-+      const project = (point, projected = false) => {
-+        const [x, z] = projected ? point : side(point);
-+        return [xOffset + (x - left) * scale, yOffset + (top - z) * scale];
-+      };
-+      view = {left, right, project, arc: arc.map((point) => project(point))};
-+      document.getElementById('swing-player').hidden = false;
-+      timeline.max = Math.max(plan.duration, plan.release_at + plan.flight_time);
-+      document.getElementById('swing-metrics').textContent =
-+        `개방 명령 ${plan.open_at.toFixed(3)}초 · 예상 이탈 ${plan.release_at.toFixed(3)}초 · 이탈 속도 ${Math.hypot(...plan.release_velocity).toFixed(2)} m/s · 예상 수평 비행 거리 ${(horizontal * plan.flight_time * 100).toFixed(1)} cm`;
-+      draw(0);
-+      replay();
-+    },
-+  };
-+})();
-diff --git a/physical_ai_server/physical_ai_server/grasp_detection.py b/physical_ai_server/physical_ai_server/grasp_detection.py
-new file mode 100644
-index 0000000..f154b46
---- /dev/null
-+++ b/physical_ai_server/physical_ai_server/grasp_detection.py
-@@ -0,0 +1,104 @@
-+"""Reference-image validation for the OMX wrist camera grasp region."""
-+
-+import os
-+import tempfile
-+from pathlib import Path
-+
-+import cv2
-+import numpy as np
-+
-+
-+class GraspDetector:
-+    def __init__(self, file):
-+        self.file = file
-+        self.references = {}
-+        if file.is_file():
-+            try:
-+                with np.load(file, allow_pickle=False) as data:
-+                    for label in ('empty', 'held'):
-+                        if label not in data:
-+                            continue
-+                        image = data[label]
-+                        angle = float(data[f'{label}_angle'])
-+                        if image.shape == (64, 64) and image.dtype == np.uint8 and np.isfinite(angle):
-+                            self.references[label] = image, angle
-+            except (OSError, ValueError, KeyError):
-+                self.references.clear()
-+
-+    @staticmethod
-+    def crop(data):
-+        try:
-+            gray = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE)
-+        except cv2.error as error:
-+            raise ValueError('그리퍼 카메라 영상을 읽을 수 없습니다.') from error
-+        if gray is None:
-+            raise ValueError('그리퍼 카메라 영상을 읽을 수 없습니다.')
-+        height, width = gray.shape
-+        region = gray[height * 3 // 10:height * 7 // 10, width * 3 // 10:width * 7 // 10]
-+        return cv2.resize(region, (64, 64), interpolation=cv2.INTER_AREA)
-+
-+    @staticmethod
-+    def distance(a, b):
-+        return float(cv2.absdiff(a, b).mean()) / 255
-+
-+    def check_references(self):
-+        if not all(label in self.references for label in ('empty', 'held')):
-+            raise ValueError('빈 그리퍼와 탁구공을 잡은 카메라 기준을 각각 저장하세요.')
-+        empty, empty_angle = self.references['empty']
-+        held, held_angle = self.references['held']
-+        if abs(empty_angle - held_angle) > .14:
-+            raise ValueError('두 기준의 그리퍼 각도를 비슷하게 맞춘 뒤 다시 저장하세요.')
-+        if self.distance(empty, held) < .055:
-+            raise ValueError('두 기준 영상이 너무 비슷합니다. 공이 카메라 중앙에 보이도록 다시 저장하세요.')
-+
-+    def capture(self, label, data, angle):
-+        image = self.crop(data)
-+        references = self.references | {label: (image, angle)}
-+        self.file.parent.mkdir(parents=True, exist_ok=True)
-+        with tempfile.NamedTemporaryFile(dir=self.file.parent, delete=False) as out:
-+            temporary = Path(out.name)
-+            try:
-+                values = {}
-+                for key, (reference, position) in references.items():
-+                    values[key] = reference
-+                    values[f'{key}_angle'] = position
-+                np.savez_compressed(out, **values)
-+                out.flush()
-+                os.replace(temporary, self.file)
-+            finally:
-+                temporary.unlink(missing_ok=True)
-+        self.references = references
-+
-+    @staticmethod
-+    def distinct_match(held, empty):
-+        return held <= .22 and empty - held >= .20 and held <= .45 * empty
-+
-+    @classmethod
-+    def matches_distances(cls, held, empty):
-+        close_match = held <= .14 and held + .025 < empty and held < .65 * empty
-+        return close_match or cls.distinct_match(held, empty)
-+
-+    def classify(self, data, angle):
-+        held, held_angle = self.references['held']
-+        image = self.crop(data)
-+        positive = self.distance(image, held)
-+        negative = self.distance(image, self.references['empty'][0])
-+        # Strong visual separation tolerates more pose variation; neither signal alone is enough.
-+        tolerance = .16 if self.distinct_match(positive, negative) else .10
-+        angle_error = abs(angle - held_angle)
-+        matches = angle_error <= tolerance and self.matches_distances(positive, negative)
-+        detail = (
-+            f'영상 차이 · 파지 {positive:.3f}, 빈 상태 {negative:.3f} · '
-+            f'그리퍼 {angle:.3f}, 기준 {held_angle:.3f} rad '
-+            f'(차이 {angle_error:.3f} / 허용 {tolerance:.3f})'
-+        )
-+        retry_candidate = (not matches and angle_error <= .10
-+                           and positive <= .28 and negative - positive >= .10)
-+        return matches, retry_candidate, detail
-+
-+    def evaluate(self, data, angle):
-+        matches, _, detail = self.classify(data, angle)
-+        return matches, detail
-+
-+    def matches(self, data, angle):
-+        return self.evaluate(data, angle)[0]

@@ -1,0 +1,10 @@
+joint_trajectory_executor:
+  ros__parameters:
+    joint_names: [joint1, joint2, joint3, joint4, joint5, gripper_joint_1]
+    step_names: [step1]
+    # Median initial joint positions over 54 pingpong ACT episodes.
+    step1: [0.058, -1.466, 1.467, 0.303, -0.033, 0.676]
+    duration: 5.0
+    epsilon: 0.05
+    action_topic: /arm_controller/follow_joint_trajectory
+    joint_states_topic: /joint_states

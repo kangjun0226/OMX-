@@ -1,0 +1,70 @@
+:root{font:16px/1.55 system-ui,sans-serif;color:#152b36;background:#eff4f5}
+*{box-sizing:border-box}
+main{max-width:1040px;margin:38px auto;padding:0 24px 32px}
+nav{display:flex;justify-content:space-between;align-items:center;color:#28756d}
+a{color:#17625f;font-weight:650;text-decoration:none}
+h1{font-size:clamp(1.8rem,4vw,2.8rem);margin:.45em 0}
+h2{font-size:1.12rem;margin:0 0 12px}
+section,.status{background:white;border:1px solid #d9e4e6;border-radius:13px;padding:18px;margin:14px 0}
+.status,.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+.status span{display:block;color:#4a646b;font-size:.85rem}
+p{margin:.5em 0;color:#36515d}
+#notice{min-height:1.5em;font-weight:650}
+#notice.error,#pose-save-result.error,#motion-result.error,#table-clearance.error{color:#a51c32}
+.buttons{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 3px}
+button,input,select{font:inherit}
+button{padding:8px 13px;border:1px solid #b9cdcf;border-radius:8px;background:#f4f9fa;color:inherit;cursor:pointer}
+button.primary{background:#15645a;color:white}
+button.stop{background:#9a233b;color:#fff;border-color:#9a233b}
+button:disabled{opacity:.45;cursor:default}
+label{font-size:.88rem;color:#36515d}
+input,select{width:100%;display:block;margin-top:5px;padding:7px;border:1px solid #b9cdcf;border-radius:7px;color:#132b34}
+
+#act-form .fields{margin-top:12px}
+
+.joint-out-of-range{color:#a51c32;font-weight:700}
+
+.camera-grid{display:grid;grid-template-columns:2fr repeat(2,minmax(0,1fr));gap:12px;align-items:start}
+.camera-grid figure{margin:0;min-width:0}
+.camera-grid figcaption{margin-bottom:6px;font-size:.9rem;font-weight:650}
+.camera-frame{aspect-ratio:4/3;position:relative;display:grid;place-items:center;overflow:hidden;background:#e8eff0;border-radius:9px;color:#456068;font-size:.85rem}
+.camera-frame img{position:absolute;width:100%;height:100%;object-fit:contain;background:#152b36}
+@media(max-width:700px){.camera-grid{grid-template-columns:1fr 1fr}.camera-main{grid-column:1/-1}}
+
+.swing-preview{border-top:1px solid #d9e4e6;margin-top:14px;padding-top:3px}
+#swing-canvas{width:100%;height:auto;background:#f4f9fa;border:1px solid #d9e4e6;border-radius:9px}
+.swing-playback{display:flex;gap:10px;align-items:center}
+.swing-playback label{flex:1}
+.swing-playback output{min-width:120px;font-variant-numeric:tabular-nums}
+#simulation-status.error{color:#a51c32}
+
+button[aria-pressed="true"]{background:#15645a;color:#fff}
+#grasp-setup{margin:12px 0}
+#wrist-camera-preview.show-grasp-region .camera-frame::after{content:"";position:absolute;inset:30%;border:2px solid #f5b45b;pointer-events:none}
+#grasp-reference-result.error,#grasp-angle-guide.error{color:#a51c32}
+
+#encoder-panel{margin-bottom:0;padding:14px;background:#f6f9fa}
+#encoder-panel h3{margin:0;font-size:1.02rem}
+.encoder-legend{display:flex;flex-wrap:wrap;gap:14px;margin:10px 0;font-size:.82rem}
+.encoder-legend span::before{content:"";display:inline-block;width:16px;margin-right:6px;vertical-align:middle;border-top:2px solid #456068}
+.encoder-legend span:nth-child(2)::before{border-top:2px dashed #456068}
+.encoder-legend span:nth-child(3)::before{border-top:2px dotted #456068}
+#encoder-joints{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+#encoder-joints button{padding:4px 8px;border-left:4px solid var(--joint-color);background:white;color:#152b36;font-size:.82rem}
+#encoder-joints button[aria-pressed="false"]{opacity:.45}
+#encoder-chart{display:block;width:100%;height:clamp(200px,34vh,320px);background:white;border:1px solid #d9e4e6;border-radius:8px}
+.grasp-settings{margin:14px 0 0;border:1px solid #d9e4e6;border-radius:8px;padding:10px}
+.grasp-settings legend{font-weight:650;padding:0 6px}
+.grasp-settings p{font-size:.83rem}
+
+.encoder-controls{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px}
+.encoder-controls button{font-size:.82rem;padding:4px 8px}
+.encoder-controls label{flex:1;min-width:115px}
+.encoder-controls output{font-size:.82rem;min-width:70px;font-variant-numeric:tabular-nums}
+
+
+#act-error{color:#a51c32}
+#grasp-gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(102px,1fr));gap:10px}
+#grasp-gallery>div{display:grid;gap:6px;padding:7px;border:1px solid #d4e4e6;border-radius:9px;text-align:center}
+#grasp-gallery img{width:100%;aspect-ratio:1;border-radius:5px}
+#grasp-gallery button{padding:5px;font-size:.82rem}

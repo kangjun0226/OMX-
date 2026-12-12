@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OMX 투척 제어</title>
+<link rel="stylesheet" href="panel.css?v=grasp-gallery-1">
+<script src="swing-preview.js?v=2" defer></script>
+<script src="encoder-graph.js?v=5" defer></script>
+<script src="panel.js?v=auto-progress-1" defer></script>
+</head>
+<body>
+<main>
+  <nav><a href="/">← Physical AI Manager</a><span id="connection" role="status">연결 중</span></nav>
+  <h1>OMX 투척 제어</h1>
+  <div class="status">
+    <div><span>제어권</span><strong id="owner">—</strong></div>
+    <div><span>현재 단계</span><strong id="phase">—</strong></div>
+    <div><span>모드</span><strong id="mode">—</strong></div>
+  </div>
+  <p id="notice" role="status" aria-live="polite"></p>
+  <section>
+    <h2>OMX 실행 모드</h2>
+    <p id="bringup-status" role="status">호스트 실행 상태 확인 중</p>
+    <div class="buttons">
+      <button id="bringup-leader" disabled>리더 연동 OMX 실행</button>
+      <button id="bringup-inference" disabled>추론 전용 OMX 실행</button>
+      <button id="bringup-stopped" type="button" disabled>OMX 종료</button>
+    </div>
+  </section>
+  <section>
+    <h2>카메라 미리보기</h2>
+    <div class="camera-grid" id="camera-preview">
+      <figure class="camera-main">
+        <figcaption>고정 카메라 · camera1</figcaption>
+        <div class="camera-frame"><img alt="고정 카메라 영상" data-camera="camera1" hidden><span>영상 대기 중</span></div>
+      </figure>
+      <figure id="wrist-camera-preview">
+        <figcaption>그리퍼 카메라 · camera2</figcaption>
+        <div class="camera-frame"><img alt="그리퍼 카메라 영상" data-camera="camera2" hidden><span>영상 대기 중</span></div>
+      </figure>
+      <figure>
+        <figcaption>추가 카메라 · camera3</figcaption>
+        <div class="camera-frame"><img alt="추가 카메라 영상" data-camera="camera3" hidden><span>영상 대기 중</span></div>
+      </figure>
+    </div>
+    <div class="buttons"><button type="button" id="camera-reconnect">카메라 미리보기 다시 연결</button></div>
+  </section>
+  <section>
+    <h2>ACT 집기 추론</h2>
+    <p id="act-status" role="status">ROS 연결 대기 중</p>
+    <p id="act-error" role="status" hidden></p>
+    <form id="act-form">
+      <label>학습 체크포인트<select id="act-model" required>
+        <option value="">체크포인트 목록 대기 중</option>
+      </select></label>
+      <div class="fields">
+        <label>작업 지시<input id="act-instruction" value="pingpong_v01" required></label>
+        <label>FPS<input id="act-fps" type="number" min="1" max="60" step="1" value="15" required></label>
+      </div>
+      <p>ACT 시작 시 로봇이 움직입니다. 추론에는 학습 때와 같은 카메라 배치를 사용하세요.</p>
+      <div class="buttons">
+        <button id="act-start" type="submit" class="primary" disabled>ACT 추론 시작</button>
+        <button id="act-stop" type="button" class="stop" disabled>ACT 추론 정지</button>
+        <button id="act-reload" type="button" disabled>목록 새로고침</button>
+      </div>
+    </form>
+    <section id="encoder-panel" hidden aria-labelledby="encoder-heading">
+      <h3 id="encoder-heading">엔코더 관절 위치</h3>
+      <p id="encoder-state" role="status">관절 데이터 대기 중</p>
+      <div class="encoder-legend"><span>엔코더 실측</span><span>컨트롤러 보간 목표</span><span>ACT 경로 전송 목표</span></div>
+      <div id="encoder-joints" aria-label="표시할 관절"></div>
+      <div class="encoder-controls">
+        <button type="button" id="encoder-zoom-in">확대</button>
+        <button type="button" id="encoder-zoom-out">축소</button>
+        <button type="button" id="encoder-zoom-reset">전체 보기</button>
+        <label>구간 이동<input type="range" id="encoder-pan" min="0" max="1000" value="1000" disabled></label>
+        <output id="encoder-interval"></output>
+      </div>
+      <canvas id="encoder-chart" role="img" aria-label="여섯 관절의 엔코더 실측, 컨트롤러 보간 목표, ACT 경로 전송 목표 그래프"></canvas>
+    </section>
+  </section>
+  <section>
+    <h2>제어권 전환</h2>
+    <div class="buttons" role="group" aria-label="투척 제어 방식">
+      <button type="button" id="throw-manual" aria-pressed="true">수동 제어</button>
+      <button type="button" id="throw-auto" aria-pressed="false" disabled>자동 제어 시작</button>
+    </div>
+    <p id="auto-throw-status" role="status">수동 제어</p>
+    <p>실물 투척 전 camera2에서 탁구공 파지를 확인합니다. 기준 영상이 없거나 공이 확인되지 않으면 투척하지 않습니다.</p>
+    <details id="grasp-setup">
+      <summary>그리퍼 기준 영상 등록 (실물 투척 필수)</summary>
+      <p>카메라 중앙 영역을 사용합니다. 그리퍼 각도와 화면 구도를 비슷하게 유지하며 빈 상태와 탁구공을 잡은 상태를 각각 저장하세요.</p>
+      <p id="grasp-reference-help" role="status"></p>
+      <div class="buttons">
+        <button type="button" id="grasp-save-lock" disabled>저장 잠금 해제</button>
+        <button type="button" data-command="capture_empty_grasp" disabled>빈 그리퍼 기준 저장</button>
+        <button type="button" data-command="capture_held_grasp" disabled>탁구공 파지 사진 추가</button>
+      </div>
+      <p id="grasp-reference-status"></p>
+      <p>파지 사진은 최대 8장까지 추가할 수 있습니다. 공이 잘 보이는 사진만 남겨 주세요. 가장 비슷한 사진을 빈 상태와 비교합니다.</p>
+      <div id="grasp-gallery" aria-label="저장된 탁구공 파지 사진"></div>
+      <p id="grasp-angle-guide"></p>
+      <p id="grasp-reference-result" role="status"></p>
+    </details>
+    <div class="buttons">
+      <button data-command="take_control">ACT에서 제어권 가져오기</button>
+      <button type="button" class="primary" data-command="claim_and_throw" disabled>공 집기 완료 · 제어권 전환 후 던지기</button>
+      <button data-command="give_back">ACT에 제어권 반환</button>
+      <button id="dry">Dry Run</button>
+      <button id="live" disabled>실물 테스트</button>
+      <button data-command="stop" class="stop">정지 요청</button>
+    </div>
+  </section>
+  <section>
+    <h2>현재 자세 저장</h2>
+    <div class="buttons"><button type="button" id="pose-save-lock" disabled>저장 잠금 해제</button>
+      <span id="pose-save-lock-state" role="status">저장 잠금</span></div>
+    <p id="joint-state">관절 데이터 대기 중</p>
+    <p id="table-clearance"></p>
+    <p id="pose-clearance-settings"></p>
+    <div class="buttons">
+      <button disabled data-command="save_ready">현재 자세를 준비 자세로 저장</button>
+      <button disabled data-command="save_swing">현재 자세를 스윙 끝 자세로 저장</button>
+      <button disabled data-command="save_reset">현재 자세를 투척 후 복귀 자세로 저장</button>
+      <button disabled data-command="save_open">현재 그리퍼를 열림값으로 저장</button>
+      <button disabled data-command="save_closed">수동 닫기 목표 저장 (선택)</button>
+    </div>
+    <p id="saved"></p>
+    <p id="gripper-values">그리퍼 설정값 대기 중</p>
+    <p id="pose-save-result" role="status" aria-live="polite"></p>
+  </section>
+  <section>
+    <h2>동작 테스트</h2>
+    <p id="motion-help" role="status">ROS 연결 대기 중</p>
+    <div class="buttons">
+      <button data-command="ready">준비 자세 이동</button>
+      <button data-command="act_home">탁구공 ACT 학습 시작 자세로 이동</button>
+      <button data-command="swing_end">스윙 끝 자세 이동</button>
+      <button data-command="swing_test">팔 스윙 테스트</button>
+      <button data-command="open">그리퍼 열기</button>
+      <button data-command="close">그리퍼 닫기</button>
+      <button data-command="measure_delay">그리퍼 개방 지연 측정</button>
+      <button data-command="reset">추론 모드 초기 자세 복귀</button>
+      <button class="primary" data-command="throw">던지기 실행</button>
+    </div>
+    <p id="motion-result" role="status" aria-live="polite"></p>
+    <progress id="dry-progress" aria-label="Dry Run 진행률" max="1" hidden></progress>
+    <p id="dry-preview" hidden></p>
+    <p id="delay"></p>
+    <div class="swing-preview">
+      <div class="buttons"><button type="button" id="simulate-swing">스윙·릴리스 시뮬레이션</button></div>
+      <p id="simulation-status" role="status"></p>
+      <div id="swing-player" hidden>
+        <canvas id="swing-canvas" width="900" height="380" aria-label="OMX 팔 측면과 예상 탁구공 궤적"></canvas>
+        <div class="swing-playback">
+          <button id="swing-play" type="button">다시 재생</button>
+          <label>시간<input id="swing-time" type="range" min="0" max="1" step=".01" value="0"></label>
+          <output id="swing-clock"></output>
+        </div>
+        <p id="swing-metrics"></p>
+        <p>실물 던지기와 같은 계획 궤적을 측면에 표시합니다. 공의 점선은 모델 기반 추정이며, 실제 이탈 지연·공기저항·충돌에 따라 낙하지점이 달라질 수 있습니다.</p>
+      </div>
+    </div>
+  </section>
+  <section>
+    <h2>속도와 릴리스 타이밍</h2>
+    <form id="settings">
+      <div class="fields">
+        <label>동작 속도 배율<input name="speed" type="number" min=".05" max="2" step=".01" required></label>
+        <label>릴리스 시점 (스윙 비율)<input name="release_fraction" type="number" min=".2" max=".8" step=".01" required></label>
+        <label>그리퍼 개방 지연 (ms)<input name="release_delay_ms" type="number" min="0" max="500" step=".1" required></label>
+        <label>작업면 높이 (베이스 원점 기준, m)<input name="table_height_m" type="number" min="-.1" max=".1" step=".001" required></label>
+        <label>최소 여유 높이 (m)<input name="clearance_m" type="number" min=".015" max=".1" step=".001" required></label>
+      </div>
+      <fieldset class="grasp-settings">
+        <legend>자동 파지 판정 및 재집기</legend>
+        <div class="fields">
+          <label>ACT 그리퍼 즉시 개폐<select name="act_gripper_snap">
+            <option value="0">끄기</option><option value="1">켜기</option>
+          </select></label>
+          <label>ACT 닫기 목표 (rad)<input name="act_gripper_close_rad" type="number" min="0" max=".13" step=".001" required></label>
+          <label>ACT 전체 닫힘 이동 시간 (초)<input name="act_gripper_close_s" type="number" min="0" max="5" step=".05" required></label>
+          <label>파지 영상 차이 허용값<input name="grasp_image_max" type="number" min="0.05" max="0.30" step="0.001" required></label>
+          <label>파지 조건 유지 시간 (초)<input name="grasp_hold_s" type="number" min=".35" max="3" step=".01" required></label>
+          <label>정체 시 재집기 대기 시간 (초)<input name="grasp_retry_s" type="number" min="5" max="180" step=".1" required></label>
+        </div>
+        <p>닫힘 이동 시간은 열림에서 닫힘까지의 전체 범위를 기준으로 합니다. 0초는 닫힘 속도 제한을 끕니다.</p>
+        <p id="grasp-similarity"></p>
+        <p>영상 차이는 0에 가까울수록 비슷합니다. 허용값을 높이면 더 다른 영상도 통과할 수 있습니다. 빈 상태와 구분이 어려우면 투척하지 않습니다.</p>
+        <p>고정 파지 각도 제한은 없습니다. 닫힌 위치가 안정되고 camera2에서 설정 시간 동안 공이 확인되면 제어권을 전환합니다. 공이 확인되지 않은 채 팔이 정체되면 재집기를 시도합니다.</p>
+      </fieldset>
+      <div class="buttons"><button type="submit">설정 저장</button><button type="button" id="use-delay">측정값을 지연 칸에 입력</button></div>
+    </form>
+  </section>
+</main>
+</body>
+</html>

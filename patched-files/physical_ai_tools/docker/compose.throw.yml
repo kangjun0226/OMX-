@@ -1,0 +1,13 @@
+services:
+  physical_ai_manager:
+    volumes:
+      - ../physical_ai_manager/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ../physical_ai_manager/omx-throw:/usr/share/nginx/html/omx-throw:ro
+  physical_ai_server:
+    image: omx-physical-ai-server:1.0.0-throw
+    build:
+      context: ./throw-runtime
+    pull_policy: never
+    environment:
+      - OMX_THROW_ENABLED=1
+      - OMX_INFERENCE_HOME_STEPS=${OMX_INFERENCE_HOME_STEPS:-}

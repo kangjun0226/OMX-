@@ -1,0 +1,682 @@
+diff --git a/physical_ai_server/physical_ai_server/grasp_detection.py b/physical_ai_server/physical_ai_server/grasp_detection.py
+index 5417c2d..6b697df 100644
+--- a/physical_ai_server/physical_ai_server/grasp_detection.py
++++ b/physical_ai_server/physical_ai_server/grasp_detection.py
+@@ -9,6 +9,12 @@ import cv2
+ import numpy as np
+ 
+ 
++REFERENCE_SIZE = (64, 64)       # grayscale thumbnail compared against the references
++MAX_REFERENCE_ANGLE_GAP = .14   # rad; empty and held references must share a gripper angle
++MIN_REFERENCE_DISTANCE = .055   # each held reference must differ from empty by at least this much
++ANGLE_TOLERANCE = .10           # rad from the held reference angle for a grasp
++
++
+ class GraspDetector:
+     HELD_KEYS = ('held',) + tuple(f'held_{i}' for i in range(2, 9))
+ 
+@@ -23,7 +29,7 @@ class GraspDetector:
+                             continue
+                         image = data[label]
+                         angle = float(data[f'{label}_angle'])
+-                        if image.shape == (64, 64) and image.dtype == np.uint8 and np.isfinite(angle):
++                        if image.shape == REFERENCE_SIZE and image.dtype == np.uint8 and np.isfinite(angle):
+                             self.references[label] = image, angle
+             except (OSError, ValueError, KeyError):
+                 self.references.clear()
+@@ -38,7 +44,7 @@ class GraspDetector:
+             raise ValueError('그리퍼 카메라 영상을 읽을 수 없습니다.')
+         height, width = gray.shape
+         region = gray[height * 3 // 10:height * 7 // 10, width * 3 // 10:width * 7 // 10]
+-        return cv2.resize(region, (64, 64), interpolation=cv2.INTER_AREA)
++        return cv2.resize(region, REFERENCE_SIZE, interpolation=cv2.INTER_AREA)
+ 
+     @staticmethod
+     def distance(a, b):
+@@ -49,9 +55,9 @@ class GraspDetector:
+ 
+     @staticmethod
+     def validate_pair(empty, held):
+-        if abs(empty[1] - held[1]) > .14:
++        if abs(empty[1] - held[1]) > MAX_REFERENCE_ANGLE_GAP:
+             raise ValueError('빈 상태와 파지 기준의 그리퍼 각도를 비슷하게 맞추세요.')
+-        if GraspDetector.distance(empty[0], held[0]) < .055:
++        if GraspDetector.distance(empty[0], held[0]) < MIN_REFERENCE_DISTANCE:
+             raise ValueError('빈 상태와 너무 비슷합니다. 탁구공이 중앙에 보이도록 다시 저장하세요.')
+ 
+     def check_references(self):
+@@ -144,7 +150,7 @@ class GraspDetector:
+             f'그리퍼 {angle:.3f}, 기준 {held_angle:.3f} rad '
+             f'(차이 {angle_error:.3f} / 허용 {angle_limit:.3f})'
+         )
+-        retry_candidate = (not matches and angle_error <= .10
++        retry_candidate = (not matches and angle_error <= ANGLE_TOLERANCE
+                            and positive <= .28 and negative - positive >= .10)
+         return matches, retry_candidate, detail
+ 
+diff --git a/physical_ai_server/physical_ai_server/inference/omx_waypoint_trajectory.py b/physical_ai_server/physical_ai_server/inference/omx_waypoint_trajectory.py
+index 7dfc449..65b168b 100644
+--- a/physical_ai_server/physical_ai_server/inference/omx_waypoint_trajectory.py
++++ b/physical_ai_server/physical_ai_server/inference/omx_waypoint_trajectory.py
+@@ -10,6 +10,14 @@ from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+ JOINT_NAMES = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'gripper_joint_1']
+ MAX_SEGMENT_SECONDS = 0.45
+ GRIPPER_COMMAND_SECONDS = 0.01
++STARTUP_OPEN_TOLERANCE = .035
++QUINTIC_ACCELERATION_FACTOR = 10 * math.sqrt(3) / 3
++
++
++def quintic_travel_time(distance, max_velocity, max_acceleration, minimum):
++    """Shortest rest-to-rest quintic segment whose peak velocity and acceleration fit."""
++    return max(minimum, 1.875 * distance / max_velocity,
++               math.sqrt(QUINTIC_ACCELERATION_FACTOR * distance / max_acceleration))
+ 
+ 
+ class OmxWaypointTrajectory:
+@@ -54,7 +62,7 @@ class OmxWaypointTrajectory:
+             raise ValueError('OMX startup requires six finite joint positions.')
+         now = time.monotonic()
+         delta = abs(start[5] - self.startup_open)
+-        if delta <= .035:
++        if delta <= STARTUP_OPEN_TOLERANCE:
+             self.open_hold_until = now + self.keep_open_seconds
+             self.last_gripper_target = start[5]
+             return True, None
+@@ -64,8 +72,7 @@ class OmxWaypointTrajectory:
+                     f'ACT 시작 전 그리퍼 열림 미확인: 실측 {start[5]:.3f}, 목표 {self.startup_open:.3f} rad.')
+             return False, None
+ 
+-        duration = max(.3, 1.875 * delta / min(.8, self.max_velocity),
+-                       math.sqrt((10 * math.sqrt(3) / 3) * delta / self.max_acceleration))
++        duration = quintic_travel_time(delta, min(.8, self.max_velocity), self.max_acceleration, .3)
+         self.startup_open_deadline = now + duration + 2
+         goal = [*start[:5], self.startup_open]
+         return False, JointTrajectory(
+@@ -107,13 +114,9 @@ class OmxWaypointTrajectory:
+             if arm_repeat and target[5] == self.last_gripper_target:
+                 return None
+ 
+-        # Peak velocity and acceleration of a rest-to-rest quintic segment.
+         distance = max(abs(target[i] - start[i]) for i in range(5))
+-        travel_time = max(
+-            self.period,
+-            1.875 * distance / self.max_velocity,
+-            math.sqrt((10 * math.sqrt(3) / 3) * distance / self.max_acceleration),
+-        )
++        travel_time = quintic_travel_time(
++            distance, self.max_velocity, self.max_acceleration, self.period)
+         if travel_time > MAX_SEGMENT_SECONDS:
+             raise ValueError('OMX waypoint is too far from the measured pose for a short segment.')
+ 
+diff --git a/physical_ai_server/physical_ai_server/throw_controller.py b/physical_ai_server/physical_ai_server/throw_controller.py
+index 7393726..de017e7 100644
+--- a/physical_ai_server/physical_ai_server/throw_controller.py
++++ b/physical_ai_server/physical_ai_server/throw_controller.py
+@@ -30,6 +30,15 @@ from physical_ai_server.grasp_detection import GraspDetector
+ JOINTS = ('joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'gripper_joint_1')
+ # Median initial joint positions across the 54 pingpong ACT episodes.
+ PINGPONG_ACT_START = np.array([.058, -1.466, 1.467, .303, -.033, .676])
++THROW_POSES = ('ready', 'swing', 'reset')
++REQUIRED_POSES = {'ready': ('ready',), 'swing_end': ('swing',), 'swing_test': ('ready', 'swing'),
++                  'throw': THROW_POSES}
++STATE_TIMEOUT = .35            # s before /joint_states counts as stale
++FRAME_TIMEOUT = .5             # s before a wrist-camera frame counts as stale
++SETTLE_SECONDS = .55           # s after an ACT handoff before direct motion may start
++HANDOFF_TIMEOUT = 3.0          # s to settle after a handoff before giving up
++SETTLED_ARM_SPEED = .12        # rad/s; faster arm joints mean the arm is still moving
++MIN_GRIPPER_TRAVEL = .06       # rad of opening needed for a release to be meaningful
+ ACTION = '/arm_controller/follow_joint_trajectory'
+ ACT_TOPIC = '/leader/joint_trajectory'
+ TICK_RADIANS = math.pi / 2048
+@@ -84,19 +93,32 @@ def duration_message(seconds):
+     return Duration(sec=sec, nanosec=nanosec)
+ 
+ 
++def stamp_seconds(stamp):
++    return stamp.sec + stamp.nanosec / 1e9
++
++
++def limit_violation(q, source):
++    """Return the joint-limit error message for one pose, or None when it is valid."""
++    outside = np.flatnonzero(~np.isfinite(q) | (q < LOWER) | (q > UPPER))
++    if not outside.size:
++        return None
++    detail = ', '.join(
++        f'{JOINTS[i]} {q[i]:+.4f} rad (허용 {LOWER[i]:+.4f} ~ {UPPER[i]:+.4f})'
++        for i in outside
++    )
++    return f'{source} 관절 제한 초과 · {detail}'
++
++
+ def check_position(q, source='자세'):
+     q = np.asarray(q, dtype=float)
+     if q.shape != (len(JOINTS),):
+         raise ValueError(f'{source}: 관절 위치가 {len(JOINTS)}개여야 합니다.')
+-    outside = np.flatnonzero(~np.isfinite(q) | (q < LOWER) | (q > UPPER))
+-    if outside.size:
+-        detail = ', '.join(
+-            f'{JOINTS[i]} {q[i]:+.4f} rad (허용 {LOWER[i]:+.4f} ~ {UPPER[i]:+.4f})'
+-            for i in outside
+-        )
+-        raise ValueError(f'{source} 관절 제한 초과 · {detail}')
++    error = limit_violation(q, source)
++    if error:
++        raise ValueError(error)
+     return q
+ 
++
+ def nominal_duration(start, end, scale):
+     distance = float(np.max(np.abs(end - start)))
+     velocity = 1.8 * scale
+@@ -106,26 +128,38 @@ def nominal_duration(start, end, scale):
+ 
+ 
+ def profile(start, end, duration, seconds):
+-    if seconds <= 0:
+-        return start.copy(), np.zeros_like(start), np.zeros_like(start)
+-    if seconds >= duration:
+-        return end.copy(), np.zeros_like(end), np.zeros_like(end)
+-    u = seconds / duration
++    """Rest-to-rest quintic position, velocity and acceleration.
++
++    ``seconds`` may be a scalar (returns 1-D arrays) or a 1-D array of sample
++    times (returns arrays with one row per sample).  Samples at or outside the
++    segment return the exact endpoint with zero velocity and acceleration.
++    """
++    t = np.asarray(seconds, dtype=float)
++    scalar = t.ndim == 0
++    t = np.atleast_1d(t)[:, None]
+     delta = end - start
+-    return (
+-        start + delta * (10 * u**3 - 15 * u**4 + 6 * u**5),
+-        delta * (30 * u**2 - 60 * u**3 + 30 * u**4) / duration,
+-        delta * (60 * u - 180 * u**2 + 120 * u**3) / duration**2,
+-    )
++    u = np.clip(t / duration, 0.0, 1.0)
++    inside = (t > 0) & (t < duration)
++    q = np.where(t <= 0, start, np.where(inside, start + delta * (10 * u**3 - 15 * u**4 + 6 * u**5), end))
++    v = np.where(inside, delta * (30 * u**2 - 60 * u**3 + 30 * u**4) / duration, 0.0)
++    a = np.where(inside, delta * (60 * u - 180 * u**2 + 120 * u**3) / duration**2, 0.0)
++    return (q[0], v[0], a[0]) if scalar else (q, v, a)
+ 
+ 
+-def axis_rotation(axis, angle):
++def skew_matrix(axis):
+     x, y, z = axis / np.linalg.norm(axis)
+-    skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
++    return np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
++
++
++def axis_rotation(axis, angle):
++    skew = skew_matrix(axis)
+     return np.eye(3) + math.sin(angle) * skew + (1 - math.cos(angle)) * (skew @ skew)
+ 
+ 
+ class OmxGeometry:
++    SELF_CLEARANCE_M = .025
++    SEGMENT_SAMPLES = 7
++
+     def __init__(self, description):
+         robot = ET.fromstring(description)
+         by_child = {joint.find('child').get('link'): joint for joint in robot.findall('joint')}
+@@ -150,27 +184,45 @@ class OmxGeometry:
+         self.chain.reverse()
+         if [name for name, _, _, axis in self.chain if axis is not None] != list(JOINTS[:5]):
+             raise ValueError('Unexpected joint order in OMX robot description.')
+-
+-    def _forward_kinematics(self, q):
+-        rotation = np.eye(3)
+-        point = np.zeros(3)
++        # Precompute per-joint constants so forward kinematics runs on many poses at once.
++        self._links = [
++            (xyz, rotation, None if axis is None else
++             (JOINTS.index(name), skew_matrix(axis), skew_matrix(axis) @ skew_matrix(axis)))
++            for name, xyz, rotation, axis in self.chain
++        ]
++        segment_count = len(self.chain) - 2
++        self._segment_pairs = np.array(
++            [(i, j) for i in range(segment_count) for j in range(i + 3, segment_count)],
++            dtype=int).reshape(-1, 2)
++
++    def _batch_forward_kinematics(self, positions):
++        """Joint origins (N, links + 1, 3) and tool rotation (N, 3, 3) for (N, 6) poses."""
++        q = np.asarray(positions, dtype=float)
++        rotation = np.broadcast_to(np.eye(3), (len(q), 3, 3))
++        point = np.zeros((len(q), 3))
+         points = [point]
+-        for name, xyz, origin_rotation, axis in self.chain:
++        for xyz, origin_rotation, joint in self._links:
+             point = point + rotation @ xyz
+             rotation = rotation @ origin_rotation
+-            if axis is not None:
+-                rotation = rotation @ axis_rotation(axis, q[JOINTS.index(name)])
++            if joint is not None:
++                index, skew, skew2 = joint
++                angle = q[:, index, None, None]
++                rotation = rotation @ (np.eye(3) + np.sin(angle) * skew + (1 - np.cos(angle)) * skew2)
+             points.append(point)
+-        return np.asarray(points), rotation
++        return np.stack(points, axis=1), rotation
++
++    def batch_arm_points(self, positions):
++        """Joint origins and TCP for an (N, 6) array of poses: shape (N, links + 1, 3)."""
++        return self._batch_forward_kinematics(positions)[0]
+ 
+     def arm_points(self, q):
+-        return self._forward_kinematics(q)[0]
++        return self.batch_arm_points(np.asarray(q, dtype=float)[None])[0]
+ 
+     def tool_transform(self, q):
+-        points, rotation = self._forward_kinematics(q)
++        points, rotation = self._batch_forward_kinematics(np.asarray(q, dtype=float)[None])
+         transform = np.eye(4)
+-        transform[:3, :3] = rotation
+-        transform[:3, 3] = points[-1]
++        transform[:3, :3] = rotation[0]
++        transform[:3, 3] = points[0, -1]
+         return transform
+ 
+     def lowest_arm_point(self, points):
+@@ -178,20 +230,56 @@ class OmxGeometry:
+         name = self.chain[index - 1][0]
+         return ('TCP' if index == len(points) - 1 else name), float(points[index, 2])
+ 
++    def _self_collisions(self, points):
++        """True for each pose whose non-adjacent link centerlines come too close."""
++        if not len(self._segment_pairs):
++            return np.zeros(len(points), dtype=bool)
++        segments = np.linspace(points[:, 2:-1], points[:, 3:], self.SEGMENT_SAMPLES, axis=2)
++        first = segments[:, self._segment_pairs[:, 0], :, None]
++        second = segments[:, self._segment_pairs[:, 1], None, :]
++        distance = np.linalg.norm(first - second, axis=-1)
++        return (distance < self.SELF_CLEARANCE_M).any(axis=(1, 2, 3))
++
++    def screen(self, positions, minimum_height, sources):
++        """Check joint limits, table clearance and self-clearance for many poses.
++
++        Poses are checked in order and the first failure raises the same error
++        a one-by-one check would.  ``sources`` maps a pose index to its label.
++        Returns the TCP height of every pose.
++        """
++        q = np.asarray(positions, dtype=float)
++        with np.errstate(invalid='ignore'):
++            limit_bad = (~np.isfinite(q) | (q < LOWER) | (q > UPPER)).any(axis=1)
++            points = self.batch_arm_points(q)
++            heights = points[:, 3:, 2]
++            table_bad = heights.min(axis=1) < minimum_height
++            self_bad = self._self_collisions(points)
++        failed = np.flatnonzero(limit_bad | table_bad | self_bad)
++        if failed.size:
++            i = int(failed[0])
++            source = sources(i)
++            if limit_bad[i]:
++                raise ValueError(limit_violation(q[i], source))
++            if table_bad[i]:
++                name, height = self.lowest_arm_point(points[i])
++                raise ValueError(
++                    f'{source} 작업면 여유 부족 · {name} 높이 {height * 100:.2f} cm, '
++                    f'필요 높이 {minimum_height * 100:.2f} cm (로봇 베이스 기준).')
++            raise ValueError('Non-adjacent arm links are too close in the sampled path.')
++        return points[:, -1, 2]
++
+     def check_clearance(self, q, minimum_height, source='자세'):
+-        points = self.arm_points(q)
+-        name, height = self.lowest_arm_point(points)
++        """Table and self-clearance for one pose; returns its TCP height."""
++        q = np.asarray(q, dtype=float)
++        points = self.batch_arm_points(q[None])
++        name, height = self.lowest_arm_point(points[0])
+         if height < minimum_height:
+             raise ValueError(
+                 f'{source} 작업면 여유 부족 · {name} 높이 {height * 100:.2f} cm, '
+                 f'필요 높이 {minimum_height * 100:.2f} cm (로봇 베이스 기준).')
+-        # Coarse self-clearance screen for non-adjacent articulated link centerlines.
+-        segments = [np.linspace(a, b, 7) for a, b in zip(points[2:-1], points[3:])]
+-        for i, first in enumerate(segments):
+-            for second in segments[i + 3:]:
+-                if np.min(np.linalg.norm(first[:, None] - second[None, :], axis=2)) < .025:
+-                    raise ValueError('Non-adjacent arm links are too close in the sampled path.')
+-        return float(points[-1, 2])
++        if self._self_collisions(points)[0]:
++            raise ValueError('Non-adjacent arm links are too close in the sampled path.')
++        return float(points[0, -1, 2])
+ 
+ 
+ @dataclass
+@@ -222,19 +310,23 @@ def build_plan(current, mode, poses, settings, geometry):
+     tcp_heights = []
+     goal = FollowJointTrajectory.Goal()
+     goal.trajectory.joint_names = list(JOINTS)
++    points = goal.trajectory.points
++
++    def append_samples(times, q, v, a, source):
++        # Validate the whole batch first; the first failing sample raises, as before.
++        tcp_heights.extend(geometry.screen(q, minimum_height, lambda i: source(times[i])).tolist())
++        for seconds, position, velocity, acceleration in zip(
++                times, q.tolist(), v.tolist(), a.tolist()):
++            at = duration_message(seconds)
++            if points and at == points[-1].time_from_start:
++                continue
++            points.append(JointTrajectoryPoint(
++                positions=position, velocities=velocity, accelerations=acceleration,
++                time_from_start=at,
++            ))
+ 
+-    def append_sample(seconds, q, v, a, source):
+-        check_position(q, source)
+-        tcp_heights.append(geometry.check_clearance(q, minimum_height, source))
+-        at = duration_message(seconds)
+-        if goal.trajectory.points and at == goal.trajectory.points[-1].time_from_start:
+-            return
+-        goal.trajectory.points.append(JointTrajectoryPoint(
+-            positions=q.tolist(), velocities=v.tolist(), accelerations=a.tolist(),
+-            time_from_start=at,
+-        ))
+-
+-    append_sample(0, start, np.zeros(6), np.zeros(6), '동작 시작 자세')
++    append_samples([0.0], start[None], np.zeros((1, 6)), np.zeros((1, 6)),
++                   lambda _seconds: '동작 시작 자세')
+     elapsed = 0.0
+     cursor = start.copy()
+     if mode in ('ready', 'swing_test', 'throw'):
+@@ -290,14 +382,15 @@ def build_plan(current, mode, poses, settings, geometry):
+                 ))
+         elif label == 'SWING':
+             phases.append((start_time + duration / 2, 'FOLLOW_THROUGH'))
+-        for t in sorted(samples):
+-            q, v, a = profile(cursor, endpoint, duration, t)
+-            if release:
+-                q[5], v[5], a[5] = (float(value[0]) for value in profile(
+-                    np.array([cursor[5]]), np.array([settings['open_position']]),
+-                    gripper_time, t - open_at,
+-                ))
+-            append_sample(start_time + t, q, v, a, f'{label} 궤적 {start_time + t:.3f}초')
++        times = np.array(sorted(samples))
++        q, v, a = profile(cursor, endpoint, duration, times)
++        if release:
++            grip = profile(np.array([cursor[5]]), np.array([settings['open_position']]),
++                           gripper_time, times - open_at)
++            for array, column in zip((q, v, a), grip):
++                array[:, 5] = column[:, 0]
++        append_samples((start_time + times).tolist(), q, v, a,
++                       lambda seconds, label=label: f'{label} 궤적 {seconds:.3f}초')
+         cursor = endpoint.copy()
+         if release:
+             cursor[5] = settings['open_position']
+@@ -412,6 +505,26 @@ class ThrowController:
+     def busy(self):
+         return self.plan is not None or self.queued_throw or self.recovery is not None
+ 
++    # Shared readiness checks -------------------------------------------------
++
++    def throw_poses_saved(self):
++        return all(name in self.poses for name in THROW_POSES)
++
++    def frame_fresh(self, now=None):
++        now = time.monotonic() if now is None else now
++        return self.camera_frame is not None and now - self.camera_frame[0] <= FRAME_TIMEOUT
++
++    def arm_settled(self):
++        return not self.action_busy and self.arm_speed is not None and self.arm_speed <= SETTLED_ARM_SPEED
++
++    def gripper_can_open(self, q):
++        return self.settings['open_position'] - q[5] > MIN_GRIPPER_TRAVEL
++
++    def reset_grasp_match(self):
++        self.match_started_at = self.match_angle = None
++        self.match_count = 0
++        self.ambiguous_since = self.ambiguous_position = None
++
+     def trigger(self, operation):
+         def callback(_request, response):
+             try:
+@@ -434,7 +547,7 @@ class ThrowController:
+             self.validate(settings)
+             poses = {}
+             for name, pose in data.get('poses', {}).items():
+-                if name in ('ready', 'swing', 'reset'):
++                if name in THROW_POSES:
+                     poses[name] = check_position(pose).tolist()
+             self.settings, self.poses = settings, poses
+         except (ValueError, TypeError, OSError) as error:
+@@ -582,7 +695,7 @@ class ThrowController:
+             self.geometry = None
+ 
+     def joint_state_ready(self):
+-        return self.state is not None and time.monotonic() - self.state[0] <= .35
++        return self.state is not None and time.monotonic() - self.state[0] <= STATE_TIMEOUT
+ 
+     def measured(self):
+         if not self.joint_state_ready():
+@@ -681,39 +794,35 @@ class ThrowController:
+     def preview_swing(self):
+         if self.geometry is None:
+             raise RuntimeError('OMX-F 로봇 모델을 수신해야 합니다.')
+-        if not all(name in self.poses for name in ('ready', 'swing', 'reset')):
++        if not self.throw_poses_saved():
+             raise RuntimeError('준비 자세, 스윙 끝 자세, 초기 자세를 먼저 저장하세요.')
+ 
+         start = self.measured()
+-        if self.settings['open_position'] - start[5] <= .06:
++        if not self.gripper_can_open(start):
+             raise RuntimeError('현재 그리퍼에서 열림 목표까지의 이동 범위가 부족합니다. 파지 후 다시 확인하세요.')
+         plan = build_plan(start, 'throw', self.poses, self.settings, self.geometry)
+         release_at = next(t for t, phase in plan.phases if phase == 'RELEASE')
+         points = plan.goal.trajectory.points
++        times = [stamp_seconds(point.time_from_start) for point in points]
+ 
+-        def seconds(point):
+-            stamp = point.time_from_start
+-            return stamp.sec + stamp.nanosec / 1e9
+-
+-        release = min(points, key=lambda point: abs(seconds(point) - release_at))
+-        q = np.asarray(release.positions)
+-        velocity = np.asarray(release.velocities)
++        release_index = min(range(len(points)), key=lambda i: abs(times[i] - release_at))
++        q = np.asarray(points[release_index].positions)
++        velocity = np.asarray(points[release_index].velocities)
+         step = 1e-4
+         geometry = self.geometry
+-        origin = geometry.arm_points(q)[-1]
+-        tcp_velocity = (geometry.arm_points(q + velocity * step)[-1] -
+-                        geometry.arm_points(q - velocity * step)[-1]) / (2 * step)
++        origin, ahead, behind = geometry.batch_arm_points(
++            [q, q + velocity * step, q - velocity * step])[:, -1]
++        tcp_velocity = (ahead - behind) / (2 * step)
+         floor = self.settings['table_height_m']
+         gravity = 9.81
+         vertical = tcp_velocity[2]
+         flight_time = (vertical + math.sqrt(vertical ** 2 + 2 * gravity * (origin[2] - floor))) / gravity
+-        frames = []
+         stride = max(1, math.ceil(len(points) / 160))
+-        for index, point in enumerate(points):
+-            if index % stride and point is not release and index != len(points) - 1:
+-                continue
+-            frames.append([seconds(point), geometry.arm_points(point.positions).round(5).tolist(),
+-                           round(point.positions[5], 5)])
++        selected = [i for i in range(len(points))
++                    if not i % stride or i == release_index or i == len(points) - 1]
++        arm = geometry.batch_arm_points([points[i].positions for i in selected]).round(5)
++        frames = [[times[i], arm[k].tolist(), round(points[i].positions[5], 5)]
++                  for k, i in enumerate(selected)]
+         return json.dumps({
+             'frames': frames, 'duration': plan.duration, 'phases': plan.phases,
+             'floor': floor, 'release_at': release_at, 'open_at': plan.release_command_at,
+@@ -753,7 +862,7 @@ class ThrowController:
+         self.require_pose_save()
+         if self.auto_armed:
+             raise RuntimeError('수동 제어로 전환한 뒤 기준 영상을 저장하세요.')
+-        if self.camera_frame is None or time.monotonic() - self.camera_frame[0] > .5:
++        if not self.frame_fresh():
+             raise RuntimeError('그리퍼 카메라의 최신 프레임이 필요합니다.')
+         angle = float(self.measured()[5])
+         self.grasp_detector.capture(label, self.camera_frame[1], angle)
+@@ -772,12 +881,9 @@ class ThrowController:
+         self.auto_armed = False
+         self.auto_started_act = False
+         self.auto_message = message
+-        self.match_count = 0
+-        self.match_started_at = None
+-        self.match_angle = None
++        self.reset_grasp_match()
+         self.checked_sample_at = None
+         self.last_match_frame = None
+-        self.ambiguous_since = self.ambiguous_position = None
+         self.approach_open_angle = None
+ 
+     def set_auto_throw(self, request, response):
+@@ -798,7 +904,7 @@ class ThrowController:
+                 raise ValueError('정지 상태의 추론 전용 모드에서 ACT 제어권을 확인하세요.')
+             if not self.hardware_enabled or not self.release_enabled:
+                 raise ValueError('실물 투척과 릴리스를 활성화한 매니저에서 실행하세요.')
+-            if not all(name in self.poses for name in ('ready', 'swing', 'reset')):
++            if not self.throw_poses_saved():
+                 raise ValueError('준비·스윙 끝·초기 자세를 먼저 저장하세요.')
+             self.grasp_detector.check_references()
+             self.disarm_auto('자동 투척 대기 · 영상 파지 확인 시 1회 실행')
+@@ -826,9 +932,7 @@ class ThrowController:
+             self.auto_message = '자동 투척 대기 · ACT 준비 중 (그리퍼 열림 확인 후 시작)'
+             return
+         if not self.joint_state_ready():
+-            self.match_started_at = self.match_angle = None
+-            self.match_count = 0
+-            self.ambiguous_since = self.ambiguous_position = None
++            self.reset_grasp_match()
+             self.auto_message = '자동 투척 대기 · 최신 관절값을 받지 못했습니다.'
+             return
+         sample_at = self.state[0]
+@@ -888,7 +992,7 @@ class ThrowController:
+             self.disarm_auto(f'자동 투척 해제 · {error}')
+ 
+     def watch_recovery_candidate(self, sample_at, retry_candidate):
+-        if not retry_candidate or self.arm_speed is None or self.arm_speed > .12:
++        if not retry_candidate or self.arm_speed is None or self.arm_speed > SETTLED_ARM_SPEED:
+             self.ambiguous_since = self.ambiguous_position = None
+             return
+         current = self.state[1]
+@@ -904,7 +1008,7 @@ class ThrowController:
+         if restart is None or self.geometry is None or not self.client.server_is_ready():
+             raise RuntimeError('그리퍼 제어 또는 동일 ACT 모델 재시작이 준비되지 않았습니다.')
+         current = self.measured()
+-        if self.settings['open_position'] - current[5] <= .06:
++        if not self.gripper_can_open(current):
+             raise RuntimeError('공이 빠질 수 있도록 그리퍼 열림 목표를 다시 교시하세요.')
+         build_plan(current, 'open', self.poses, self.settings | {'speed': .25}, self.geometry)
+         self.claim()
+@@ -920,15 +1024,15 @@ class ThrowController:
+             self.finish('재집기 취소 · 관절 상태 또는 제어권을 확인하세요.')
+             return
+         elapsed = now - (self.handoff_at if recovery.stage == 'wait' else recovery.opened_at)
+-        if elapsed >= 3:
++        if elapsed >= HANDOFF_TIMEOUT:
+             self.finish(f'재집기 취소 · 팔 정지 또는 개방 미확인. 현재 그리퍼 {self.state[1][5]:.3f} rad.')
+             return
+-        if self.action_busy or self.arm_speed is None or self.arm_speed > .12:
++        if not self.arm_settled():
+             return
+-        if recovery.stage == 'wait' and elapsed >= .55:
++        if recovery.stage == 'wait' and elapsed >= SETTLE_SECONDS:
+             recovery.start_angle = float(self.state[1][5])
+             recovery.target_angle = self.settings['open_position']
+-            if recovery.target_angle - recovery.start_angle <= .06:
++            if recovery.target_angle - recovery.start_angle <= MIN_GRIPPER_TRAVEL:
+                 self.finish('재집기 취소 · 그리퍼 열림 목표까지 이동 여유가 부족합니다.')
+                 return
+             self.recovery = None
+@@ -943,7 +1047,7 @@ class ThrowController:
+             self.recovery = recovery
+             self.auto_message = '팔 정지 · 그리퍼 개방 중'
+         elif (recovery.stage == 'hold' and elapsed >= .65 and
+-              self.state[1][5] - recovery.start_angle >= .06 and
++              self.state[1][5] - recovery.start_angle >= MIN_GRIPPER_TRAVEL and
+               abs(self.state[1][5] - recovery.target_angle) <= .07):
+             self.recovery = None
+             self.dry_run = recovery.restore_dry_run
+@@ -966,10 +1070,10 @@ class ThrowController:
+             raise RuntimeError('리더와 다른 제어 명령을 종료하세요.')
+         if self.geometry is None or not self.client.server_is_ready():
+             raise RuntimeError('OMX-F 로봇 모델과 팔 컨트롤러를 확인하세요.')
+-        if not all(name in self.poses for name in ('ready', 'swing', 'reset')):
++        if not self.throw_poses_saved():
+             raise RuntimeError('준비 자세, 스윙 끝 자세, 초기 자세를 먼저 저장하세요.')
+         current = self.measured()
+-        if self.settings['open_position'] - current[5] <= .06:
++        if not self.gripper_can_open(current):
+             raise RuntimeError('그리퍼를 확인하세요. 현재 위치에서 열림 목표까지의 이동 범위가 부족합니다.')
+         self.require_ball()
+         build_plan(current, 'throw', self.poses, self.settings, self.geometry)
+@@ -987,13 +1091,13 @@ class ThrowController:
+             reason = '관절 실측값 수신 지연'
+         elif self.external_publishers():
+             reason = '외부 관절 제어 명령 감지'
+-        elif elapsed >= 3.0:
++        elif elapsed >= HANDOFF_TIMEOUT:
+             reason = '제어권 전환 후 3초 안에 팔 정지 확인 실패'
+         if reason:
+             self.queued_throw = False
+             self.finish(f'투척 취소 · {reason}')
+             return
+-        if elapsed < .55 or self.action_busy or self.arm_speed is None or self.arm_speed > .12:
++        if elapsed < SETTLE_SECONDS or not self.arm_settled():
+             if self.queued_auto_throw:
+                 self.auto_message = '닫힘 유지 확인 · ACT 정지, 팔이 안정될 때까지 대기'
+             return
+@@ -1024,19 +1128,17 @@ class ThrowController:
+             raise RuntimeError('Another trajectory publisher is present.')
+         if self.geometry is None:
+             raise RuntimeError('A valid OMX-F /robot_description is required.')
+-        if not self.dry_run and time.monotonic() - self.handoff_at < .55:
++        if not self.dry_run and time.monotonic() - self.handoff_at < SETTLE_SECONDS:
+             raise RuntimeError('Wait for the previous ACT command to settle.')
+         if mode == 'measure' and self.dry_run:
+             raise RuntimeError('Gripper delay can only be measured during an approved hardware test.')
+         if not self.dry_run and getattr(self.node, 'robot_type', None) not in (None, 'omx_f'):
+             raise RuntimeError('OMX-F 이외의 로봇 유형이 설정되어 있습니다.')
+-        if not self.dry_run and (self.action_busy or self.arm_speed is None or self.arm_speed > .12):
++        if not self.dry_run and not self.arm_settled():
+             raise RuntimeError('Wait for the arm action to finish and the joints to settle.')
+         if not self.dry_run and mode == 'throw' and not self.release_enabled:
+             raise RuntimeError('Live ball release is disabled. Use Dry Run or the low-speed swing test.')
+-        required = {'ready': ('ready',), 'swing_end': ('swing',), 'swing_test': ('ready', 'swing'),
+-                    'throw': ('ready', 'swing', 'reset')}
+-        for name in required.get(mode, ()):
++        for name in REQUIRED_POSES.get(mode, ()):
+             if name not in self.poses:
+                 raise RuntimeError(f'Save the {name.upper()} pose first.')
+ 
+@@ -1044,11 +1146,10 @@ class ThrowController:
+         profile_settings = self.settings.copy()
+         if not self.dry_run and mode != 'throw':
+             profile_settings['speed'] = min(profile_settings['speed'], .25)
+-        if not self.dry_run and mode == 'throw' and self.settings['open_position'] - current[5] <= .06:
++        if not self.dry_run and mode == 'throw' and not self.gripper_can_open(current):
+             raise RuntimeError('현재 그리퍼 위치에서 열림 목표까지의 이동 범위를 확인하세요.')
+-        if mode == 'measure':
+-            if self.settings['open_position'] - current[5] <= .06:
+-                raise RuntimeError('Close the gripper before measuring its opening delay.')
++        if mode == 'measure' and not self.gripper_can_open(current):
++            raise RuntimeError('Close the gripper before measuring its opening delay.')
+         plan = build_plan(current, mode, self.poses, profile_settings, self.geometry)
+         if not self.dry_run and not self.client.server_is_ready():
+             raise RuntimeError(f'{ACTION} is not ready.')
+@@ -1144,7 +1245,9 @@ class ThrowController:
+             return
+         now = time.monotonic()
+         if not self.dry_run and not self.cancelled:
+-            if (self.state is None or now - self.state[0] > .35 or self.external_publishers() or
++            # Live-motion watchdog: stale joints, a competing publisher, or a goal that
++            # never started or overran its plan all cancel the trajectory.
++            if (self.state is None or now - self.state[0] > STATE_TIMEOUT or self.external_publishers() or
+                     (self.motion_start is None and now - self.pending_since > 3) or
+                     (self.motion_start is not None and now - self.motion_start > self.plan.duration + 2)):
+                 self.stop()
+@@ -1201,8 +1304,7 @@ class ThrowController:
+             elapsed = time.monotonic() - self.motion_start
+             progress = min(1.0, elapsed / self.plan.duration)
+             for point in reversed(self.plan.goal.trajectory.points):
+-                stamp = point.time_from_start
+-                if stamp.sec + stamp.nanosec / 1e9 <= elapsed:
++                if stamp_seconds(point.time_from_start) <= elapsed:
+                     preview = list(point.positions)
+                     break
+         clearance = None

@@ -79,13 +79,15 @@ if [[ "$wrist_first" == true ]]; then
         "$camera1_device" "$camera2_device"
 fi
 
-camera3_device=${devices[4]}
-if [[ "$camera3_device" == - ]]; then
-    camera3_device=
+# ROS 2 rejects empty name:= arguments. Omit unavailable optional devices.
+if [[ -n "${devices[1]}" ]]; then
+    launch_args+=("leader_port:=${devices[1]}")
+fi
+if [[ -n "${devices[4]}" && "${devices[4]}" != - ]]; then
+    launch_args+=("camera3_device:=${devices[4]}")
 fi
 
 exec ros2 launch open_manipulator_bringup omx_ai.launch.py \
-    "follower_port:=${devices[0]}" "leader_port:=${devices[1]}" \
+    "follower_port:=${devices[0]}" \
     "camera1_device:=$camera1_device" "camera2_device:=$camera2_device" \
-    "camera3_device:=$camera3_device" \
     "${launch_args[@]}"

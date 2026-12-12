@@ -62,10 +62,10 @@ index 03fd438..63f6258 100644
              ],
              output='both',
 diff --git a/open_manipulator_bringup/launch/omx_ai.launch.py b/open_manipulator_bringup/launch/omx_ai.launch.py
-index 6106d89..ce94cbe 100644
+index 6106d89..36cb951 100644
 --- a/open_manipulator_bringup/launch/omx_ai.launch.py
 +++ b/open_manipulator_bringup/launch/omx_ai.launch.py
-@@ -18,29 +18,74 @@
+@@ -18,36 +18,87 @@
  
  """Launch file for AI teleoperation of OMX L for leader, OMX F for follower."""
  
@@ -151,25 +151,22 @@ index 6106d89..ce94cbe 100644
 +    start_follower = robot_process('omx_f_follower_ai.launch.py', follower_port, 'init_position:=false')
  
      # Step 2: Run the joint trajectory executor for the follower
++    raised_home = LaunchConfiguration('raised_test_home').perform(context).lower() == 'true'
++    home_file = 'initial_positions.yaml'
++    if not use_leader:
++        home_file = 'pingpong_act_initial_positions.yaml'
++    elif raised_home:
++        home_file = 'raised_initial_positions.yaml'
      trajectory_params_file = PathJoinSubstitution([
-@@ -50,28 +95,70 @@ def generate_launch_description():
-         'initial_positions.yaml',
+         FindPackageShare('open_manipulator_bringup'),
+         'config',
+         'omx_f_follower_ai',
+-        'initial_positions.yaml',
++        home_file,
      ])
  
-+    trajectory_parameters = [trajectory_params_file]
-+    if LaunchConfiguration('raised_test_home').perform(context).lower() == 'true':
-+        # Leave the gripper inside its allowed range after homing.
-+        trajectory_parameters.append({
-+            'step_names': ['step1'],
-+            'step1': [0.0, 0.0, 0.0, 0.0, 0.0, 0.30],
-+            'epsilon': 0.05,
-+        })
-+
      joint_trajectory_executor = Node(
-         package='open_manipulator_bringup',
-         executable='joint_trajectory_executor',
--        parameters=[trajectory_params_file],
-+        parameters=trajectory_parameters,
+@@ -57,21 +108,57 @@ def generate_launch_description():
          output='screen',
      )
  
@@ -191,6 +188,7 @@ index 6106d89..ce94cbe 100644
 -        LogInfo(msg='Starting omx_f_follower_ai.launch.py...'),
 -        start_follower,
 +    recording_processes = []
++    manager_process = None
 +    if LaunchConfiguration('start_recording_tools').perform(context).lower() == 'true':
 +        for camera_name in ('camera1', 'camera2', 'camera3'):
 +            device = LaunchConfiguration(f'{camera_name}_device').perform(context)
@@ -214,10 +212,9 @@ index 6106d89..ce94cbe 100644
 +            manager_command = [os.path.expanduser('~/physical_ai_tools/docker/start_omx_manager.sh')]
 +            if LaunchConfiguration('start_throw_panel').perform(context).lower() == 'true':
 +                manager_command.append('--with-throw')
-+            recording_processes.append(ExecuteProcess(
-+                cmd=manager_command,
-+                output='screen',
-+            ))
++            manager_process = ExecuteProcess(cmd=manager_command, output='screen')
++            if use_leader:
++                recording_processes.append(manager_process)
 +
 +    def start_leader_after_homing(event, context):
 +        if context.is_shutdown:
@@ -225,7 +222,10 @@ index 6106d89..ce94cbe 100644
 +        if event.returncode:
 +            return [EmitEvent(event=Shutdown(reason='OMX-F homing failed.'))]
 +        if not use_leader:
-+            return [LogInfo(msg='OMX-F homing completed. Ready for policy inference.')]
++            ready = [LogInfo(msg='OMX-F homing completed. Ready for policy inference.')]
++            if manager_process is not None:
++                ready.append(manager_process)
++            return ready
 +        return [LogInfo(msg='Starting omx_l_leader_ai.launch.py...'), start_leader]
 +
 +    return [
@@ -343,15 +343,147 @@ index 41f0851..4d50ab9 100644
              description='Port name for hardware connection.',
          ),
          DeclareLaunchArgument(
+diff --git a/open_manipulator_bringup/open_manipulator_bringup/joint_trajectory_executor.py b/open_manipulator_bringup/open_manipulator_bringup/joint_trajectory_executor.py
+index 9fee450..0b6f827 100755
+--- a/open_manipulator_bringup/open_manipulator_bringup/joint_trajectory_executor.py
++++ b/open_manipulator_bringup/open_manipulator_bringup/joint_trajectory_executor.py
+@@ -19,6 +19,7 @@
+ import math
+ import sys
+ 
++from action_msgs.msg import GoalStatus
+ from control_msgs.action import FollowJointTrajectory
+ import numpy as np
+ import rclpy
+@@ -97,12 +98,9 @@ class JointTrajectoryExecutor(Node):
+         )
+ 
+         self.current_positions = None
+-        self.current_velocities = None
+-        self.reached_target = False
+         self.num_points = 100  # Number of points for smooth trajectory
+-        self.goal_handle = None
+-        self.last_status_time = 0.0
+-        self.status_interval = 1.0  # Log status every second
++        self.goal_pending = False
++        self.goal_succeeded = False
+         self.current_step = 0
+ 
+         self.get_logger().info('Waiting for action server...')
+@@ -128,66 +126,47 @@ class JointTrajectoryExecutor(Node):
+     def goal_response_callback(self, future):
+         goal_handle = future.result()
+         if not goal_handle.accepted:
+-            self.get_logger().info('Goal rejected :(')
+-            return
+-
+-        self.get_logger().info('Goal accepted :)')
+-        self.goal_handle = goal_handle
++            self.get_logger().error('Homing goal was rejected.')
++            self.shutdown_node(1)
++        goal_handle.get_result_async().add_done_callback(self.goal_result_callback)
++
++    def goal_result_callback(self, future):
++        response = future.result()
++        if (response.status != GoalStatus.STATUS_SUCCEEDED or
++                response.result.error_code != FollowJointTrajectory.Result.SUCCESSFUL):
++            self.get_logger().error(f'Homing goal failed: {response.result.error_string}')
++            self.shutdown_node(1)
++        self.goal_succeeded = True
+ 
+     def joint_state_callback(self, msg):
+-        if set(self.joint_names).issubset(set(msg.name)):
+-            self.current_positions = [
+-                msg.position[msg.name.index(j)] for j in self.joint_names
+-            ]
+-            self.current_velocities = [
+-                msg.velocity[msg.name.index(j)] for j in self.joint_names
+-            ]
+-
+-            # Check if current step has reached its target
+-            if self.goal_handle is None:
+-                if self.current_step < len(self.positions_list):
+-                    target_positions = self.get_step_target_positions()
+-                    self.get_logger().info(
+-                        f'Moving to step {self.current_step} target positions'
+-                    )
+-
+-                    goal_msg = FollowJointTrajectory.Goal()
+-                    goal_msg.trajectory = self.create_smooth_trajectory(
+-                        self.current_positions, target_positions
+-                    )
+-
+-                    goal_msg.path_tolerance = []
+-                    goal_msg.goal_tolerance = []
+-                    goal_msg.goal_time_tolerance.sec = 0
+-                    goal_msg.goal_time_tolerance.nanosec = 0
+-
+-                    self.get_logger().info('Sending goal...')
+-                    self._send_goal_future = self.action_client.send_goal_async(
+-                        goal_msg, feedback_callback=self.feedback_callback
+-                    )
+-                    self._send_goal_future.add_done_callback(
+-                        self.goal_response_callback
+-                    )
+-                else:
+-                    self.get_logger().info('All steps completed!')
+-                    self.shutdown_node()
+-                    return
+-
+-            # Check if current step has reached its target
+-            if self.check_step_completion():
+-                if not self.reached_target:
+-                    self.reached_target = True
+-                    self.get_logger().info(f'🎯 Step {self.current_step} completed!')
+-                    self.goal_handle = None
+-                    self.current_step += 1
+-                    self.reached_target = False
+-
+-    def shutdown_node(self):
+-        if self.goal_handle:
+-            self.goal_handle.cancel_goal_async()
++        if not set(self.joint_names).issubset(msg.name):
++            return
++        self.current_positions = [msg.position[msg.name.index(j)] for j in self.joint_names]
++
++        if self.goal_pending:
++            if not self.goal_succeeded or not self.check_step_completion():
++                return
++            self.current_step += 1
++            self.goal_pending = False
++            self.goal_succeeded = False
++
++        if self.current_step == len(self.positions_list):
++            self.get_logger().info('All steps completed!')
++            self.shutdown_node(0)
++
++        goal = FollowJointTrajectory.Goal()
++        goal.trajectory = self.create_smooth_trajectory(
++            self.current_positions, self.get_step_target_positions(),
++        )
++        self.get_logger().info(f'Moving to step {self.current_step + 1}')
++        self.goal_pending = True
++        future = self.action_client.send_goal_async(goal, feedback_callback=self.feedback_callback)
++        future.add_done_callback(self.goal_response_callback)
++
++    def shutdown_node(self, status):
+         self.destroy_node()
+         rclpy.shutdown()
+-        sys.exit(0)
++        sys.exit(status)
+ 
+     def angle_to_radian(self, angle):
+         return angle * math.pi / 180
 diff --git a/open_manipulator_bringup/package.xml b/open_manipulator_bringup/package.xml
-index 493ccfd..b3693de 100644
+index 493ccfd..5b474ef 100644
 --- a/open_manipulator_bringup/package.xml
 +++ b/open_manipulator_bringup/package.xml
-@@ -14,6 +14,7 @@
+@@ -14,6 +14,8 @@
    <author email="ywh@robotis.com">Wonho Yun</author>
    <author email="wwj@robotis.com">Woojin Wie</author>
    <depend>rclpy</depend>
 +  <exec_depend>sensor_msgs</exec_depend>
++  <exec_depend>action_msgs</exec_depend>
    <depend>dynamixel_hardware_interface</depend>
    <depend>ros_gz_bridge</depend>
    <depend>ros_gz_sim</depend>
@@ -367,6 +499,46 @@ index cd5c582..60dacee 100644
              'joint_trajectory_executor = open_manipulator_bringup.joint_trajectory_executor:main',
              'om_create_udev_rules = open_manipulator_bringup.om_create_udev_rules:main',
          ],
+diff --git a/open_manipulator_bringup/config/omx_f_follower_ai/pingpong_act_initial_positions.yaml b/open_manipulator_bringup/config/omx_f_follower_ai/pingpong_act_initial_positions.yaml
+new file mode 100644
+index 0000000..065e5da
+--- /dev/null
++++ b/open_manipulator_bringup/config/omx_f_follower_ai/pingpong_act_initial_positions.yaml
+@@ -0,0 +1,10 @@
++joint_trajectory_executor:
++  ros__parameters:
++    joint_names: [joint1, joint2, joint3, joint4, joint5, gripper_joint_1]
++    step_names: [step1]
++    # Median initial joint positions over 54 pingpong ACT episodes.
++    step1: [0.058, -1.466, 1.467, 0.303, -0.033, 0.676]
++    duration: 5.0
++    epsilon: 0.05
++    action_topic: /arm_controller/follow_joint_trajectory
++    joint_states_topic: /joint_states
+diff --git a/open_manipulator_bringup/config/omx_f_follower_ai/raised_initial_positions.yaml b/open_manipulator_bringup/config/omx_f_follower_ai/raised_initial_positions.yaml
+new file mode 100644
+index 0000000..14591e6
+--- /dev/null
++++ b/open_manipulator_bringup/config/omx_f_follower_ai/raised_initial_positions.yaml
+@@ -0,0 +1,18 @@
++joint_trajectory_executor:
++  ros__parameters:
++    joint_names:
++      - joint1
++      - joint2
++      - joint3
++      - joint4
++      - joint5
++      - gripper_joint_1
++
++    step_names: [step1]  # Names of the steps
++
++    step1: [0.0, 0.0, 0.0, 0.0, 0.0, 0.30]
++
++    duration: 5.0
++    epsilon: 0.05
++    action_topic: '/arm_controller/follow_joint_trajectory'
++    joint_states_topic: '/joint_states'
 diff --git a/open_manipulator_bringup/open_manipulator_bringup/camera_reconnect.py b/open_manipulator_bringup/open_manipulator_bringup/camera_reconnect.py
 new file mode 100644
 index 0000000..9445a36

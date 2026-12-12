@@ -7,6 +7,7 @@ import re
 import signal
 import subprocess
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 PROJECT = Path(__file__).resolve().parent
@@ -73,6 +74,15 @@ class Bringup:
              '--once --field name --qos-reliability best_effort', 'bash', topic],
             timeout=75, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
+    def wait_for_inference_home(self):
+        deadline = time.monotonic() + 90
+        with LOG.open() as log:
+            while time.monotonic() < deadline and self.managed_running():
+                if 'OMX-F homing completed. Ready for policy inference.' in log.read():
+                    return True
+                time.sleep(.2)
+        return False
+
     def switch(self, mode):
         try:
             if not self.group_running() and self.other_bringup():
@@ -88,11 +98,12 @@ class Bringup:
                     ['bash', str(PROJECT / 'start_omx.sh'), '--panel-managed', *MODES[mode]],
                     cwd=PROJECT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             self.mode = mode
-            topic = '/leader/joint_states' if mode == 'leader' else '/joint_states'
-            if not self.wait_for_joint_state(topic) or not self.managed_running():
-                raise RuntimeError(f'OMX 관절값을 수신하지 못했습니다. 로그: {LOG}')
             if mode == 'inference':
+                if not self.wait_for_inference_home():
+                    raise RuntimeError(f'탁구공 ACT 시작 자세에 도달하지 못했습니다. 로그: {LOG}')
                 self.gate(False)
+            elif not self.wait_for_joint_state('/leader/joint_states') or not self.managed_running():
+                raise RuntimeError(f'OMX 관절값을 수신하지 못했습니다. 로그: {LOG}')
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
             self.message = str(exc)
         finally:

@@ -1,8 +1,15 @@
 # OMX-
 
-ROS 2 Jazzy와 Physical AI Tools로 만든 OMX 탁구공 프로젝트입니다. OMX-F가 ACT 모델로 탁구공을 집고, ROS 2 직접 제어로 던집니다.
+ROS 2 Jazzy와 Physical AI Tools로 만든 OMX 프로젝트입니다. 두 작업이 들어 있습니다.
 
-**처음이라면** [실행 가이드 PDF](docs/OMX-Run-Guide.pdf)부터 보세요. 실행 명령, 패널 사용 순서, 파일 위치가 한 문서에 있습니다.
+| 작업 | 내용 | 폴더 |
+|---|---|---|
+| **탁구공 집기·투척** | OMX-F가 ACT 모델로 탁구공을 집고, ROS 2 직접 제어로 던집니다 | [`omx_ball_catch/`](omx_ball_catch/README.md) |
+| **컵 옮기기** | OMX-F가 ACT 모델로 컵을 집어 ArUco 마커 위에 내려놓습니다 | [`omx_cup_placement/`](omx_cup_placement/README.md) |
+
+아래 실행 명령과 파일 목록은 탁구공 집기·투척 기준입니다. 컵 옮기기는 [맨 아래](#컵-옮기기-act)를 보세요.
+
+**탁구공 작업이 처음이라면** [실행 가이드 PDF](docs/OMX-Run-Guide.pdf)부터 보세요. 실행 명령, 패널 사용 순서, 파일 위치가 한 문서에 있습니다.
 
 ## 실행 명령
 
@@ -23,16 +30,20 @@ OMX-/
 ├── docs/
 │   └── OMX-Run-Guide.pdf      ← 실행 가이드 (명령, 패널 순서, 파일 위치)
 ├── CLAUDE.md                  ← 터미널 Claude가 자동으로 읽는 프로젝트 안내
-├── omx_ball_catch/            ← PC의 ~/omx_ball_catch 그대로. 실행에 직접 쓰임
+├── omx_ball_catch/            ← [탁구공] PC의 ~/omx_ball_catch 그대로. 실행에 직접 쓰임
 │   ├── start_omx.sh, panel_bringup.py, omx_ball_catch/discover_hardware.py
 │   ├── config/waypoint_interpolation.json
 │   ├── docs/                  ← UI 가이드 PDF, 실물 투척 절차, ArUco 관절 보정
 │   ├── models/                ← ACT 030000 체크포인트 설정 (가중치는 저장소에 없음)
 │   └── omx-github-handoff/    ← 원본 저장소 2개에 적용하는 패치 (설치 기준)
-├── patched-files/             ← 패치를 적용한 결과 코드 모아보기 (읽기 전용)
+├── patched-files/             ← [탁구공] 패치를 적용한 결과 코드 모아보기 (읽기 전용)
 │   ├── physical_ai_tools/     ← PC의 ~/physical_ai_tools와 같은 경로
 │   └── open_manipulator/      ← PC의 ~/open_manipulator와 같은 경로
-└── omx-setup/                 ← 쓰지 않는 초기 설정 기록
+├── omx_cup_placement/         ← [컵 옮기기] 작업 기록, ACT 모델 설정
+│   ├── README.md              ← 데이터 수집·학습·추론 기록
+│   ├── model/                 ← config.json, train_config.json (가중치는 Release)
+│   └── media/                 ← 시연 영상 자리
+└── omx-setup/                 ← 리더·팔로워 초기 설정 기록 (컵 옮기기가 따름)
 ```
 
 **코드가 세 군데에 있는 이유:** 이 프로젝트는 ROBOTIS 원본 저장소 2개(`open_manipulator`, `physical_ai_tools`)를 고쳐서 씁니다. 그래서 고친 부분은 `omx-github-handoff/`에 패치로 보관합니다. 패치만으로는 코드를 읽기 어려워서, 적용한 결과를 `patched-files/`에 같은 경로로 모아 두었습니다. `omx_ball_catch/`는 원본 저장소에 속하지 않는 이 프로젝트만의 코드입니다.
@@ -108,3 +119,14 @@ OMX-/
 - [OMX 제어 UI 실행 가이드 PDF](omx_ball_catch/docs/OMX-Control-UI-Guide.pdf)
 - [설치와 패치 적용](omx_ball_catch/omx-github-handoff/README.md)
 - [패치 적용 결과 모아보기](patched-files/README.md)
+
+## 컵 옮기기 (ACT)
+
+OMX-L로 시연을 녹화하고 Physical AI Manager에서 ACT를 학습해, OMX-F가 컵을 집어 ArUco 마커 위에 내려놓게 한 작업입니다. 투척 제어 패치 없이 Physical AI Manager의 기본 녹화·학습·추론 화면을 씁니다.
+
+| 항목 | 내용 |
+|---|---|
+| 작업 기록 | [omx_cup_placement/README.md](omx_cup_placement/README.md) — 작업 구성, 시연 순서, 녹화·학습 설정, 진행하며 확인한 점 |
+| 모델 | [omx_cup_placement/model/](omx_cup_placement/model/README.md) — `omx_place_cup_act_v1`, 15,000스텝 |
+| 데이터셋 | `byeol/omx_f_place_cup_on_marker2` (30 에피소드, 15 FPS, 저장소에 없음) |
+| 리더·팔로워 설정 | [omx-setup/](omx-setup/README.md) |
